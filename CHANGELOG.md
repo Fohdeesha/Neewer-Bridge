@@ -13,6 +13,16 @@ binaries, runs the tests, and publishes the GitHub release automatically (with
 this file's entry as the release notes). The binary prints its version on
 startup (first log line) and via `neewer-bridge --version`.
 
+## [1.11.1] — 2026-12-02
+
+### Fixed
+
+- **The reset for a light that cannot get in now also covers the first
+  connect after a restart (Linux).** 1.11.0 only counted lights that had
+  connected since the bridge started, so after a reboot or an upgrade a light
+  that was advertising but could not connect was never helped. A light that is
+  switched off is still left alone: it is never heard advertising.
+
 ## [1.11.0] — 2026-12-01
 
 ### Fixed

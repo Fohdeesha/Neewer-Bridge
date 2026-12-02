@@ -63,8 +63,8 @@ use crate::protocol::{queries, LightState, Mode};
 use crate::recovery::{Outcome, Problem, RecoveryMode, StaleLinkRecovery, Step, StepOutcome};
 use crate::scan::ScanCoordinator;
 
-/// How long a light that was connected may stay unreachable before the bridge
-/// resets the adapter for it. Longer than any outage the weakest link here has
+/// How long a light may be heard advertising without getting in before the
+/// bridge resets the adapter for it. Longer than any outage the weakest link here has
 /// recovered from by itself (the TL21C's longest ordinary ones were 31 and 34
 /// minutes, 2026-11-12, so a reset at 20 costs it one at worst), far shorter
 /// than the faults that never cleared on their own: the TL21C locked out for 3
@@ -74,8 +74,8 @@ pub const LOST_RESET_AFTER: Duration = Duration::from_secs(20 * 60);
 /// How long after the first reset the second one runs, if the light is still
 /// not back.
 pub const LOST_RESET_AGAIN: Duration = Duration::from_secs(2 * 3600);
-/// Resets per outage. A light that is simply switched off costs the others two
-/// short drops and then nothing more.
+/// Resets per outage. A light that can be heard but never gets in (out at the
+/// edge of range, say) costs the others two short drops and then nothing more.
 pub const LOST_MAX_RESETS: u32 = 2;
 /// After a reset was refused as too soon, how long before asking again.
 const LOST_RETRY: Duration = Duration::from_secs(30);
@@ -86,9 +86,9 @@ const LOST_RETRY: Duration = Duration::from_secs(30);
 /// scan that cannot start, a stalled, deaf or stuck controller. Twice a light
 /// stayed unreachable for days while the others worked and none of them could
 /// say why (2026-11-07, and 11-13 until the stuck discovery was understood).
-/// An adapter power-cycle resets everything below BlueZ, so a light that was
-/// connected earlier in this process, is still being heard advertising, and
-/// has not got back in for [`LOST_RESET_AFTER`] gets one, and another
+/// An adapter power-cycle resets everything below BlueZ, so a light that is
+/// being heard advertising and has not got in for [`LOST_RESET_AFTER`] gets
+/// one, and another
 /// [`LOST_RESET_AGAIN`] later (a bluetoothd restart, in `auto`), and then no
 /// more until it comes back. Each drops the other lights for a few seconds;
 /// they hold what they show and reconnect.
@@ -97,15 +97,18 @@ const LOST_RETRY: Duration = Duration::from_secs(30);
 /// range) is not the stack's fault, and a reset would only drop the others
 /// for nothing: it gets one line in the log and no reset, however long it
 /// stays away. "Heard" is the controller's own advertising reports
-/// ([`crate::controller::Heard`]), taken while the bridge scans for it.
+/// ([`crate::controller::Heard`]), taken while the bridge scans for it. That
+/// is also why a light that has not connected since the bridge started counts:
+/// after a reboot or an upgrade a light that is advertising but cannot get in
+/// is exactly the case this is for, and one that is off is never heard.
+/// (1.11.0 counted only lights connected earlier in the process.)
 ///
 /// Kept per MAC in [`Outages`], which outlives the bridge's in-process
 /// restarts, so a restart does not hand a lost light a fresh budget.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Outage {
-    /// The light has had a session in this process.
-    pub ever_connected: bool,
-    /// When it was lost; `None` while connected.
+    /// Since when it has not been connected (or since the bridge started);
+    /// `None` while connected.
     pub since: Option<Instant>,
     /// When it was first heard advertising during this outage.
     pub heard_from: Option<Instant>,
@@ -130,15 +133,14 @@ impl Outage {
     /// running.
     pub fn connected(&mut self) -> Option<Outage> {
         let ended = self.since.is_some().then_some(*self);
-        *self = Outage { ever_connected: true, ..Outage::default() };
+        *self = Outage::default();
         ended
     }
 
-    /// The light is not connected at `now`. An outage starts only for a light
-    /// that has been connected before: one that is switched off from the start
-    /// is not lost, it was never found.
+    /// The light is not connected at `now`: an outage starts, if none is
+    /// running.
     pub fn not_connected(&mut self, now: Instant) {
-        if self.ever_connected && self.since.is_none() {
+        if self.since.is_none() {
             self.since = Some(now);
         }
     }
@@ -508,9 +510,9 @@ impl LightActor {
         if quiet {
             warn!(
                 light = %label, lost_secs,
-                "this light has not been heard advertising since it was lost — it looks switched off, \
-                 out of battery or out of range, so the bridge leaves the adapter alone and keeps \
-                 looking for it"
+                "this light is not connected and has not been heard advertising — it looks switched \
+                 off, out of battery or out of range, so the bridge leaves the adapter alone and \
+                 keeps looking for it"
             );
         }
         if spent {
@@ -527,8 +529,8 @@ impl LightActor {
         if !retrying {
             error!(
                 light = %label, lost_secs, reset = n, of = LOST_MAX_RESETS, step = %step,
-                "this light is advertising but has not got back in since it was lost, and nothing \
-                 else explains it — resetting the Bluetooth stack for it"
+                "this light is advertising but has not been able to connect, and nothing else \
+                 explains it — resetting the Bluetooth stack for it"
             );
         }
         let outcome = self.recovery.recover_step(Problem::LightUnreachable, label, step).await;
@@ -1234,16 +1236,37 @@ mod tests {
     }
 
     #[test]
-    fn a_light_never_connected_is_never_lost() {
-        // The TL60, switched off from the start: it was never found, so no
-        // reset is ever due for it, however long it stays away.
+    fn a_light_switched_off_since_the_start_is_never_reset() {
+        // The TL60, off from the start: never heard, so no reset is ever due
+        // for it, however long it stays away.
         let t0 = Instant::now();
         let mut o = Outage::default();
         for s in (0..200_000u64).step_by(2) {
             o.not_connected(t0 + Duration::from_secs(s));
+            o.heard(None);
             assert_eq!(o.reset_due(t0 + Duration::from_secs(s)), None);
             assert!(!o.spent(t0 + Duration::from_secs(s)));
         }
+    }
+
+    #[test]
+    fn a_light_that_cannot_get_in_after_a_restart_is_reset_too() {
+        // After a reboot or an upgrade: never connected in this process, but
+        // advertising and failing every connect. 1.11.0 left this one alone.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        o.not_connected(at(0));
+        o.heard(Some(at(8)));
+        assert_eq!(o.reset_due(at(8 + LOST_RESET_AFTER.as_secs() - 1)), None);
+        assert_eq!(o.reset_due(at(8 + LOST_RESET_AFTER.as_secs())), Some(1));
+        // And one that connects within seconds of the start ends its outage
+        // there, quietly.
+        let mut o = Outage::default();
+        o.not_connected(at(0));
+        let ended = o.connected().expect("the start counts as an outage");
+        assert_eq!(ended.since, Some(at(0)));
+        assert_eq!(o, Outage::default());
     }
 
     #[test]
@@ -1331,7 +1354,7 @@ mod tests {
         o.gave_up = true;
         let ended = o.connected().expect("an outage was running");
         assert_eq!((ended.since, ended.resets), (Some(at(0)), 2));
-        assert_eq!(o, Outage { ever_connected: true, ..Outage::default() });
+        assert_eq!(o, Outage::default());
         // The next loss is a new outage with both resets available again, and
         // it has to be heard again: the last outage's hearing does not carry.
         o.not_connected(at(10_000));

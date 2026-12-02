@@ -101,9 +101,9 @@ scan_pause_secs  = 15    # idle gap between bursts (s) so a powered-off/flaky li
 # If discovery scans are accepted but no command reaches the adapter for 3 minutes
 # (Linux only: the kernel's discovery is stuck, so a light that drops cannot come
 # back), the same steps run, and again every 10 minutes while it lasts.
-# And a light that was connected and is still advertising (Linux only: the adapter
-# hears it) but has not got back in for 20 minutes, for no reason any of the above
-# can name, gets an adapter power-cycle, and a second reset 2 hours later (a
+# And a light that is advertising (Linux only: the adapter hears it) but has not
+# been able to connect for 20 minutes, for no reason any of the above can name,
+# gets an adapter power-cycle, and a second reset 2 hours later (a
 # bluetoothd restart in "auto", another power-cycle in "adapter"), then nothing
 # more until it comes back. A light that has gone quiet (off, flat battery, out of
 # range) is never a reason to reset anything.

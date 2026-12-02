@@ -290,7 +290,7 @@ for each source.
 - **Some lights work, but one that dropped never comes back.** If the log says
   `Bluetooth discovery is stuck`, Linux has stopped scanning, so nothing that
   drops can reconnect; the bridge power-cycles the adapter after three minutes.
-  A light that is still advertising but hasn't got back in for 20 minutes, for
+  A light that is advertising but hasn't been able to connect for 20 minutes, for
   no reason the bridge can name, gets an adapter power-cycle too, and a
   bluetoothd restart two hours later. A light that has gone quiet (off, flat
   battery, out of range) is left alone; the log says so.
