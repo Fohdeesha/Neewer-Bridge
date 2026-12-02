@@ -7,10 +7,7 @@
 //! on real hardware is debuggable.
 
 use anyhow::{bail, Context, Result};
-use btleplug::api::{
-    BDAddr, CharPropFlags, Central, Characteristic, Manager as _, Peripheral as _, ScanFilter,
-    WriteType,
-};
+use btleplug::api::{BDAddr, CharPropFlags, Central, Characteristic, Manager as _, Peripheral as _, WriteType};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -502,6 +499,16 @@ pub fn writes_accepted() -> u64 {
     WRITES_ACCEPTED.load(Ordering::Relaxed)
 }
 
+/// Discovery scans the platform has accepted, process-wide.
+static DISCOVERY_STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many discovery scans the platform has accepted. On BlueZ each one should
+/// put commands on the wire to the controller; a run of accepted starts with not
+/// one command sent is a host stack whose discovery is stuck (`controller.rs`).
+pub fn discovery_starts() -> u64 {
+    DISCOVERY_STARTS.load(Ordering::Relaxed)
+}
+
 /// Enumerate BLE adapters with their index + OS info string (for `adapters` CLI
 /// and so users know what to put in `[ble] adapter`).
 pub async fn list_adapters() -> Result<Vec<(usize, String)>> {
@@ -518,8 +525,7 @@ pub async fn list_adapters() -> Result<Vec<(usize, String)>> {
 /// descending RSSI (strongest first).
 pub async fn scan(adapter: &Adapter, secs: u64) -> Result<Vec<Found>> {
     info!(seconds = secs, "starting BLE scan");
-    adapter
-        .start_scan(ScanFilter::default())
+    discovery::start(adapter)
         .await
         .context("start_scan failed (check Bluetooth permissions / adapter power)")?;
     tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -528,7 +534,7 @@ pub async fn scan(adapter: &Adapter, secs: u64) -> Result<Vec<Found>> {
     // in `find_by_mac` below, for the reason recorded there: a scan left running
     // is exactly the adapter load the bridge's scan coordinator exists to avoid.
     let listed = adapter.peripherals().await.context("listing peripherals");
-    let _ = adapter.stop_scan().await;
+    let _ = discovery::stop(adapter).await;
     let peripherals = listed?;
 
     let mut out = Vec::new();
@@ -562,10 +568,7 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
     let target_bytes = parse_mac(target_mac)?;
     let target = normalize_mac(target_mac);
     info!(mac = %target, ?timeout, "looking for light by MAC");
-    adapter
-        .start_scan(ScanFilter::default())
-        .await
-        .context("start_scan failed")?;
+    discovery::start(adapter).await.context("start_scan failed")?;
 
     let start = Instant::now();
     loop {
@@ -577,7 +580,7 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
         let peripherals = match adapter.peripherals().await.context("listing peripherals") {
             Ok(list) => list,
             Err(e) => {
-                let _ = adapter.stop_scan().await;
+                let _ = discovery::stop(adapter).await;
                 return Err(e);
             }
         };
@@ -591,12 +594,12 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
             // BlueZ reaps discovered device objects some time after discovery
             // stops, and there is no reason to race it for a log field.
             let name = peripheral_name(&p).await;
-            let _ = adapter.stop_scan().await;
+            let _ = discovery::stop(adapter).await;
             info!(mac = %target, %name, "found light");
             return Ok(p);
         }
         if start.elapsed() >= timeout {
-            let _ = adapter.stop_scan().await;
+            let _ = discovery::stop(adapter).await;
             bail!("light {target} not found within {timeout:?} (is it powered on and in range?)");
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -613,19 +616,159 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
 /// `LE Set Scan Enable` timeouts until this became on-demand). Light actors find
 /// their peripheral among whatever the current burst has discovered
 /// ([`find_scanned`]).
+///
+/// On Linux the scan looks for LE devices only; see [`discovery`].
 pub async fn start_scan(adapter: &Adapter) -> Result<()> {
-    observed(
-        adapter
-            .start_scan(ScanFilter::default())
-            .await
-            .context("start_scan failed (check Bluetooth permissions / adapter power)"),
-    )
+    let started = discovery::start(adapter)
+        .await
+        .context("start_scan failed (check Bluetooth permissions / adapter power)");
+    if started.is_ok() {
+        DISCOVERY_STARTS.fetch_add(1, Ordering::Relaxed);
+    }
+    observed(started)
 }
 
 /// Stop the shared scan. Used by the [`crate::scan`] coordinator's duty cycle so
 /// the adapter isn't scanning while every light is already connected.
 pub async fn stop_scan(adapter: &Adapter) -> Result<()> {
-    observed(adapter.stop_scan().await.context("stop_scan failed"))
+    observed(discovery::stop(adapter).await.context("stop_scan failed"))
+}
+
+/// Starting and stopping discovery.
+///
+/// btleplug's BlueZ backend always asks for `Transport = auto`, which on a
+/// dual-mode adapter is interleaved discovery: an LE scan plus a classic
+/// Bluetooth inquiry. Every Neewer light is LE only, so the inquiry finds
+/// nothing, and it is how the fleet lost its scanning on 2026-11-15: the
+/// controller refused an inquiry cancel while the kernel still had an inquiry
+/// marked running (Linux forgives that refusal only when it has not), and the
+/// kernel's discovery state stuck at "stopping" for 16 days. While that state
+/// holds, the kernel runs no background scan, so no light that drops can
+/// reconnect.
+///
+/// So on Linux discovery is started here instead, with `Transport = le`, over a
+/// D-Bus connection of the bridge's own. BlueZ ties a discovery to the
+/// connection that asked for it (only that connection may stop it), so the
+/// connection is kept for the life of the process and replaced only when it
+/// stops working. Discovered devices land in BlueZ's object tree as before,
+/// where btleplug's listing finds them.
+#[cfg(target_os = "linux")]
+mod discovery {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use anyhow::{anyhow, Context, Result};
+    use btleplug::platform::Adapter;
+    use dbus::arg::{PropMap, Variant};
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+    use dbus::blocking::{Connection, Proxy};
+
+    /// Each call normally answers within milliseconds. Shorter than the 30 s
+    /// btleplug allows, so a hung daemon is noticed by the same deadline as
+    /// before.
+    const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+    const ADAPTER: &str = "org.bluez.Adapter1";
+
+    static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
+
+    /// The filter every scan uses: LE devices only, every advertisement
+    /// reported (the default btleplug used too).
+    pub(super) fn le_filter() -> PropMap {
+        let mut filter = PropMap::new();
+        filter.insert("Transport".into(), Variant(Box::new("le".to_string())));
+        filter.insert("DuplicateData".into(), Variant(Box::new(true)));
+        filter
+    }
+
+    /// Errors after which the connection itself cannot be trusted: a reply
+    /// that never came (it keeps one of the connection's pending-reply slots
+    /// for good), a refusal because those slots ran out, or a dropped
+    /// connection. Anything else is BlueZ's answer to the call.
+    pub(super) fn connection_unusable(name: Option<&str>) -> bool {
+        match name {
+            None => true,
+            Some(n) => matches!(
+                n,
+                "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Timeout"
+                    | "org.freedesktop.DBus.Error.Disconnected"
+                    | "org.freedesktop.DBus.Error.LimitsExceeded"
+            ),
+        }
+    }
+
+    fn describe(e: &dbus::Error) -> anyhow::Error {
+        match (e.name(), e.message()) {
+            (Some(name), Some(msg)) => anyhow!("{msg} ({name})"),
+            (Some(name), None) => anyhow!("{name}"),
+            (None, Some(msg)) => anyhow!("{msg}"),
+            (None, None) => anyhow!("D-Bus call failed"),
+        }
+    }
+
+    /// Run `call` against the adapter on the shared connection (opened if
+    /// needed), off the async runtime.
+    async fn on_adapter<T, F>(adapter: &Adapter, call: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Proxy<'_, &Connection>) -> std::result::Result<T, dbus::Error> + Send + 'static,
+    {
+        let id = super::adapter_id(adapter).await;
+        if id.is_empty() {
+            // Its info could not be read: gone, or bluetoothd is down.
+            anyhow::bail!("the adapter cannot be reached (is it still there? is bluetoothd running?)");
+        }
+        let path = crate::recovery::adapter_object_path(&id)?;
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let mut held = CONNECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if held.is_none() {
+                *held = Some(Connection::new_system().context("connecting to the system D-Bus")?);
+            }
+            let conn = held.as_ref().expect("just opened");
+            let proxy = conn.with_proxy("org.bluez", path.as_str(), CALL_TIMEOUT);
+            call(&proxy).map_err(|e| {
+                if connection_unusable(e.name()) {
+                    // Dropping it also ends any discovery BlueZ holds for it.
+                    *held = None;
+                }
+                describe(&e)
+            })
+        })
+        .await
+        .context("discovery call task")?
+    }
+
+    pub async fn start(adapter: &Adapter) -> Result<()> {
+        on_adapter(adapter, |proxy| {
+            // BlueZ refuses to start discovery on an adapter that is off;
+            // btleplug powered it on first, and so does this.
+            proxy.set(ADAPTER, "Powered", true)?;
+            proxy.method_call::<(), _, _, _>(ADAPTER, "SetDiscoveryFilter", (le_filter(),))?;
+            proxy.method_call::<(), _, _, _>(ADAPTER, "StartDiscovery", ())
+        })
+        .await
+    }
+
+    pub async fn stop(adapter: &Adapter) -> Result<()> {
+        on_adapter(adapter, |proxy| proxy.method_call::<(), _, _, _>(ADAPTER, "StopDiscovery", ())).await
+    }
+}
+
+/// Elsewhere btleplug's own scan is used: WinRT has no classic inquiry to
+/// avoid.
+#[cfg(not(target_os = "linux"))]
+mod discovery {
+    use anyhow::Result;
+    use btleplug::api::{Central, ScanFilter};
+    use btleplug::platform::Adapter;
+
+    pub async fn start(adapter: &Adapter) -> Result<()> {
+        Ok(adapter.start_scan(ScanFilter::default()).await?)
+    }
+
+    pub async fn stop(adapter: &Adapter) -> Result<()> {
+        Ok(adapter.stop_scan().await?)
+    }
 }
 
 /// Look for a peripheral with `target_mac` among those already discovered by the
@@ -1061,6 +1204,45 @@ mod tests {
         }
         for n in ["LHB-B35DA7F3", "", "iPhone"] {
             assert!(!is_neewer_name(n), "{n} should not match");
+        }
+    }
+
+    /// BlueZ maps `Transport = "auto"` to interleaved discovery on a dual-mode
+    /// adapter, which runs a classic inquiry; only `"le"` keeps it out. A typo
+    /// here is refused by BlueZ as an invalid argument, so it would show, but a
+    /// value of "auto" would bring the inquiry back silently.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_asks_bluez_for_le_devices_only() {
+        let filter = discovery::le_filter();
+        let transport = dbus::arg::cast::<String>(&*filter["Transport"].0);
+        assert_eq!(transport.map(String::as_str), Some("le"));
+        assert_eq!(dbus::arg::cast::<bool>(&*filter["DuplicateData"].0), Some(&true));
+        assert_eq!(filter.len(), 2, "no other filter keys: {:?}", filter.keys().collect::<Vec<_>>());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_connection_level_failures_replace_the_discovery_connection() {
+        for broken in [
+            None,
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            Some("org.freedesktop.DBus.Error.Timeout"),
+            Some("org.freedesktop.DBus.Error.Disconnected"),
+            Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+        ] {
+            assert!(discovery::connection_unusable(broken), "{broken:?}");
+        }
+        // BlueZ's own answers keep it: replacing the connection would drop a
+        // discovery BlueZ is running for it.
+        for answer in [
+            "org.bluez.Error.InProgress",
+            "org.bluez.Error.NotReady",
+            "org.bluez.Error.Failed",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            assert!(!discovery::connection_unusable(Some(answer)), "{answer}");
         }
     }
 

@@ -5,11 +5,84 @@
 # conffile, kept current by upgrades) and creates config.toml from it ONCE, on
 # the first install. From then on config.toml is the admin's: no upgrade
 # touches it, and only a purge removes it.
+#
+# It also turns classic Bluetooth (BR/EDR) off in bluetoothd, see below.
 set -e
 
 CONF_DIR=/etc/neewer-bridge
 CONF="$CONF_DIR/config.toml"
 EXAMPLE="$CONF_DIR/config.example.toml"
+
+BT_CONF=/etc/bluetooth/main.conf
+# Marks the line this package added, so removing the package can take it out
+# again. postrm matches it exactly: change both together.
+BT_MARK="# Added by neewer-bridge: classic Bluetooth off (Neewer lights are LE only). Removing the package takes this out."
+
+# Every Neewer light is Bluetooth LE only. On an adapter that also does classic
+# Bluetooth, discovery runs a classic inquiry alongside the LE scan, and on the
+# Realtek dongles this was built on a refused inquiry cancel left the kernel's
+# discovery stuck, so lights that dropped could not reconnect (2026-11-15 to
+# 12-01). The bridge's own scans are LE only already; this keeps every other
+# scan on the machine LE only too. An admin's own ControllerMode is left alone,
+# and so is a main.conf that is a symlink. Returns 1 when it changes nothing.
+set_le_only() {
+    [ -f "$BT_CONF" ] && [ ! -L "$BT_CONF" ] || return 1
+    grep -qxF "$BT_MARK" "$BT_CONF" && return 1
+    current=$(sed -n 's/^[[:space:]]*ControllerMode[[:space:]]*=[[:space:]]*\([A-Za-z]*\).*/\1/p' "$BT_CONF" | tail -n 1)
+    if [ -n "$current" ]; then
+        if [ "$current" != le ]; then
+            cat <<EOF
+neewer-bridge: $BT_CONF sets ControllerMode = $current, so it is left as it is.
+  The bridge only scans for LE devices either way; "le" there keeps every
+  other scan on this machine from running a classic inquiry too.
+EOF
+        fi
+        return 1
+    fi
+    # Into [General]: under the commented-out default if it is there, else
+    # straight after the section header, else in a new [General] at the end.
+    # (This runs as an `if` condition, where `set -e` does not apply, so every
+    # step is checked by hand: a half-written main.conf must never land.)
+    tmp="$BT_CONF.neewer-bridge-tmp"
+    before=$(awk 'END { print NR }' "$BT_CONF") || return 1
+    if ! awk -v mark="$BT_MARK" '
+        /^[ \t]*\[/ { section = $0; gsub(/^[ \t]*\[|\][ \t]*$/, "", section) }
+        { line[NR] = $0; sect[NR] = section }
+        END {
+            at = 0
+            for (i = 1; i <= NR && !at; i++)
+                if (sect[i] == "General" && line[i] ~ /^[ \t]*#[ \t]*ControllerMode[ \t]*=/) at = i
+            for (i = 1; i <= NR && !at; i++)
+                if (line[i] ~ /^[ \t]*\[General\][ \t]*$/) at = i
+            for (i = 1; i <= NR; i++) {
+                print line[i]
+                if (i == at) { print mark; print "ControllerMode = le" }
+            }
+            if (!at) { print ""; print "[General]"; print mark; print "ControllerMode = le" }
+        }' "$BT_CONF" > "$tmp"; then
+        bt_conf_untouched "$tmp"
+        return 1
+    fi
+    # Exactly the two lines added (four with a new section), and the marker
+    # among them.
+    after=$(awk 'END { print NR }' "$tmp") || after=0
+    if { [ "$after" -ne $((before + 2)) ] && [ "$after" -ne $((before + 4)) ]; } \
+        || ! grep -qxF "$BT_MARK" "$tmp"; then
+        bt_conf_untouched "$tmp"
+        return 1
+    fi
+    if ! chmod --reference="$BT_CONF" "$tmp" || ! chown --reference="$BT_CONF" "$tmp" \
+        || ! mv -f "$tmp" "$BT_CONF"; then
+        bt_conf_untouched "$tmp"
+        return 1
+    fi
+    return 0
+}
+
+bt_conf_untouched() {
+    rm -f "$1"
+    echo "neewer-bridge: could not edit $BT_CONF; left it as it was." >&2
+}
 
 if [ "$1" = "configure" ]; then
     # -L as well as -e: a symlink the admin put there is theirs even if it
@@ -23,6 +96,15 @@ neewer-bridge: created $CONF from the example.
   Then apply:       systemctl restart neewer-bridge
   Logs:             journalctl -u neewer-bridge -f
 EOF
+    fi
+
+    if set_le_only; then
+        echo "neewer-bridge: set ControllerMode = le in $BT_CONF (classic Bluetooth off)."
+        # bluetoothd reads it at start, and powers the adapter off on the way
+        # down, which is when the kernel lets BR/EDR be turned off.
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet bluetooth.service; then
+            deb-systemd-invoke restart bluetooth.service >/dev/null || true
+        fi
     fi
 fi
 

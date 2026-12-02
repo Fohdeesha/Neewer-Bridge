@@ -13,6 +13,48 @@ binaries, runs the tests, and publishes the GitHub release automatically (with
 this file's entry as the release notes). The binary prints its version on
 startup (first log line) and via `neewer-bridge --version`.
 
+## [1.11.0] — 2026-12-01
+
+### Fixed
+
+- **Lights that dropped could stay disconnected for days while the others
+  worked (Linux).** From 2026-11-15 to 12-01 two lights could not reconnect: the
+  kernel's Bluetooth discovery had got stuck after the adapter refused to cancel
+  a classic-Bluetooth inquiry, and in that state Linux runs no scan, so a
+  connect waits for an advertisement it never sees. BlueZ still accepted every
+  scan, the connected lights kept working, and no check noticed. Three changes:
+  - The bridge now scans for Bluetooth LE devices only (every Neewer light is
+    LE). It used to ask for a combined LE and classic scan, which runs the
+    inquiry that got stuck.
+  - It now notices a stuck discovery: if scans are accepted but not one command
+    reaches the adapter for 3 minutes, it logs an error, says so in the service
+    status line, and power-cycles the adapter (then restarts bluetoothd if that
+    was not enough). A discovery that keeps getting stuck again soon after is
+    reset less and less often, at most once an hour.
+  - A light that was connected, is still advertising, and has not managed to
+    reconnect for 20 minutes, with no other check able to say why, gets an
+    adapter power-cycle, and a bluetoothd restart two hours later if it is still
+    out. Then nothing more until it comes back. A light that has gone quiet
+    (switched off, battery flat, out of range) gets one line in the log and is
+    left alone, so it never costs the other lights a reset.
+
+  All of this follows `stale_link_recovery`; `off` only logs.
+- **The adapter power-cycle works on a stuck adapter too (Linux).** Linux
+  powers an adapter off by first stopping its discovery, and refuses ("Busy")
+  if the adapter will not stop, which is exactly the state above, so the reset
+  meant to clear it could not run, and a bluetoothd restart could not either.
+  When the power-off is refused, the bridge now takes the device down directly
+  (what `hciconfig hci0 down` does), which needs nothing from the adapter.
+
+### Changed
+
+- **The Debian package turns classic Bluetooth off in bluetoothd**: it adds
+  `ControllerMode = le` to `/etc/bluetooth/main.conf` and restarts bluetoothd.
+  Removing the package takes the line out again. An admin's own
+  `ControllerMode` setting is left alone. This keeps every other scan on the
+  machine from running a classic inquiry too; classic Bluetooth devices (audio,
+  keyboards) on the same adapter stop working while it is set.
+
 ## [1.10.4] — 2026-11-12
 
 ### Added
@@ -36,6 +78,7 @@ startup (first log line) and via `neewer-bridge --version`.
 - A session that ended on a failed write logged only `writing command …`, not
   why the write failed. The log line now carries the whole cause.
 
+## [1.10.3] — 2026-11-12
 
 ### Fixed
 

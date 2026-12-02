@@ -269,7 +269,7 @@ pub async fn run(
                     );
                 }
                 let a = &adapter;
-                match recovery.recover(Problem::ScanBlocked, "discovery scan", move || scan_blocked(a)).await {
+                match recovery.recover(Problem::ScanBlocked, "discovery scan", move |_| scan_blocked(a)).await {
                     Outcome::AlreadyClear => {
                         info!("discovery scan started on the re-check; carrying on");
                         blocked = Blocked::default();

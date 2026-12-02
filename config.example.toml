@@ -98,6 +98,15 @@ scan_pause_secs  = 15    # idle gap between bursts (s) so a powered-off/flaky li
 # And one more: if no light is connected and the adapter hears no advertisement from
 # any device for 3 minutes (Linux only: the controller has gone deaf, so no light can
 # ever reconnect), the same steps run, and again every 30 minutes while it lasts.
+# If discovery scans are accepted but no command reaches the adapter for 3 minutes
+# (Linux only: the kernel's discovery is stuck, so a light that drops cannot come
+# back), the same steps run, and again every 10 minutes while it lasts.
+# And a light that was connected and is still advertising (Linux only: the adapter
+# hears it) but has not got back in for 20 minutes, for no reason any of the above
+# can name, gets an adapter power-cycle, and a second reset 2 hours later (a
+# bluetoothd restart in "auto", another power-cycle in "adapter"), then nothing
+# more until it comes back. A light that has gone quiet (off, flat battery, out of
+# range) is never a reason to reset anything.
 # Separately, and whatever this is set to, the bridge restarts
 # itself on whatever adapter is present if the one it is using disappears
 # (unplugged, or reset by the kernel and back under a new name, hci0 -> hci1).
@@ -168,10 +177,11 @@ max_files     = 5         # how many rotated files to keep, older are deleted (m
 #                                 # (ColorReplacement/Single/Two/Three-Moving/Fire), TL-series only
 # universe = 0                    # ArtNet 15-bit Port-Address (Net/Sub-Net/Universe)
 # address  = 1                    # 1-based DMX start channel
-# power_on_connect = true         # power the light on at connect. Until the first
-#                                 # ArtNet packet arrives it shows a deterministic
-#                                 # baseline (CCT 3200K @ 50%); a streaming console
-#                                 # overwrites that within its refresh interval.
+# power_on_connect = true         # power the light on at connect and show the
+#                                 # console's state. If no ArtNet for it arrives
+#                                 # within 4 s of the bridge starting, it shows a
+#                                 # deterministic baseline (CCT 3200K @ 50%) until
+#                                 # some does.
 #                                 # false = hands-off: the bridge sends NOTHING to
 #                                 # the light (no power, no colour) until the first
 #                                 # ArtNet data for it arrives

@@ -31,7 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::ble;
 use crate::config::{Config, FailsafeMode, LightCfg};
 use crate::controller;
-use crate::light::LightActor;
+use crate::light::{LightActor, Outages};
 use crate::merge;
 use crate::profile::{extract_slice, map_dmx, CctRange, Profile};
 use crate::protocol::LightState;
@@ -214,10 +214,13 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
     // bluetoothd. The process's, not a run's: a restart must not reset the
     // rate limits (see `StaleLinkRecovery::with_history`).
     let recovery_history = SharedHistory::default();
+    // Each light's outage, kept the same way, so a restart does not give a
+    // light that stays lost a fresh set of resets (see `light::Outage`).
+    let outages = Outages::default();
     loop {
         attempt += 1;
         let started_at = Instant::now();
-        let outcome = match start(&cfg, &mut stack, attempt, &carried, &recovery_history).await {
+        let outcome = match start(&cfg, &mut stack, attempt, &carried, &recovery_history, &outages).await {
             Ok(mut running) => {
                 sdnotify::ready();
                 let res = running.serve().await;
@@ -532,13 +535,18 @@ async fn stack_watchdog(watch: AdapterWatch) -> String {
 }
 
 /// Keep the service status line current: re-sent only when it changes.
-async fn report_status(scan: Arc<scan::ScanCoordinator>, total: usize, stalled: Arc<AtomicBool>) {
+async fn report_status(scan: Arc<scan::ScanCoordinator>, total: usize, health: Arc<controller::Health>) {
     let mut tick = interval(STATUS_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last = String::new();
     loop {
         tick.tick().await;
-        let line = status_line(scan.connected(), total, stalled.load(Ordering::Relaxed));
+        let line = status_line(
+            scan.connected(),
+            total,
+            health.stalled.load(Ordering::Relaxed),
+            health.discovery_stuck.load(Ordering::Relaxed),
+        );
         if line != last {
             sdnotify::status(&line);
             last = line;
@@ -548,15 +556,22 @@ async fn report_status(scan: Arc<scan::ScanCoordinator>, total: usize, stalled: 
 
 /// The running bridge's one-line service status. Pure, so it is pinned by a
 /// test. A stalled controller overrides the count: "4 of 5 lights connected" is
-/// what this line said for the whole of a seven-hour outage.
-fn status_line(connected: usize, total: usize, controller_stalled: bool) -> String {
+/// what this line said for the whole of a seven-hour outage. A stuck discovery
+/// keeps the count (the connected lights are fine) and says why the rest are
+/// not coming back: "2 of 5 lights connected" was all it said for 16 days.
+fn status_line(connected: usize, total: usize, controller_stalled: bool, discovery_stuck: bool) -> String {
     if controller_stalled {
         return "Bluetooth controller stalled — no light is being reached".into();
     }
-    match total {
-        0 => "running — no lights configured; add some to the config, then restart".into(),
+    let count = match total {
+        0 => return "running — no lights configured; add some to the config, then restart".into(),
         1 => format!("running — {connected} of 1 light connected"),
         _ => format!("running — {connected} of {total} lights connected"),
+    };
+    if discovery_stuck {
+        format!("{count}; Bluetooth discovery stuck, missing lights cannot reconnect")
+    } else {
+        count
     }
 }
 
@@ -569,6 +584,7 @@ async fn start(
     attempt: u32,
     carried: &HashMap<String, LightState>,
     recovery_history: &SharedHistory,
+    outages: &Outages,
 ) -> Result<Running> {
     if attempt > 1 {
         info!(attempt, "restarting the bridge");
@@ -627,19 +643,27 @@ async fn start(
             BackgroundExit { task: SCAN_TASK, reason: None }
         });
     }
-    // The controller stall check: no write has reached a light for a long time
-    // although the platform still reports them connected. Linux only (on Windows
-    // the GATT-read probe in light.rs does this job, per light).
-    let controller_stalled = Arc::new(AtomicBool::new(false));
+    // The controller checks: no write has reached a light for a long time
+    // although the platform still reports them connected, nothing is heard, or
+    // discovery is stuck. Linux only (on Windows the GATT-read probe in
+    // light.rs does the first job, per light).
+    let controller_health = Arc::new(controller::Health::default());
+    // Which configured lights the controller hears advertising, for the
+    // lost-light reset (`light::Outage`). Filled by the same raw socket the
+    // deaf check counts on; empty off Linux.
+    let heard = Arc::new(controller::Heard::new(
+        cfg.lights.iter().map(|l| crate::config::parse_mac(&l.mac).expect("validated mac")),
+    ));
     if cfg!(target_os = "linux") {
         match controller::hci_index(&adapter_id) {
             Some(index) => {
                 let adapter_id = adapter_id.clone();
                 let scan = scan.clone();
                 let recovery = recovery.clone();
-                let stalled = controller_stalled.clone();
+                let health = controller_health.clone();
+                let heard = heard.clone();
                 background.spawn(async move {
-                    controller::watch(adapter_id, index, scan, recovery, stalled).await;
+                    controller::watch(adapter_id, index, scan, recovery, health, heard).await;
                     BackgroundExit { task: CONTROLLER_TASK, reason: None }
                 });
             }
@@ -667,7 +691,7 @@ async fn start(
         let scan = scan.clone();
         let total = cfg.lights.len();
         background.spawn(async move {
-            report_status(scan, total, controller_stalled).await;
+            report_status(scan, total, controller_health).await;
             BackgroundExit { task: STATUS_TASK, reason: None }
         });
     }
@@ -760,6 +784,8 @@ async fn start(
             scan.clone(),
             recovery.clone(),
             hold_baseline,
+            outages.clone(),
+            heard.clone(),
         );
         actors.spawn(async move {
             actor.run().await;
@@ -1436,19 +1462,31 @@ mod tests {
 
     #[test]
     fn service_status_line_counts_connected_lights() {
-        assert_eq!(status_line(0, 5, false), "running — 0 of 5 lights connected");
-        assert_eq!(status_line(4, 5, false), "running — 4 of 5 lights connected");
-        assert_eq!(status_line(1, 1, false), "running — 1 of 1 light connected");
+        assert_eq!(status_line(0, 5, false, false), "running — 0 of 5 lights connected");
+        assert_eq!(status_line(4, 5, false, false), "running — 4 of 5 lights connected");
+        assert_eq!(status_line(1, 1, false, false), "running — 1 of 1 light connected");
         // A fresh package install runs on the example config, which has no
         // lights: say what to do rather than "0 of 0".
-        assert!(status_line(0, 0, false).contains("no lights configured"));
+        assert!(status_line(0, 0, false, false).contains("no lights configured"));
+        assert!(status_line(0, 0, false, true).contains("no lights configured"));
     }
 
     #[test]
     fn service_status_line_does_not_count_lights_on_a_stalled_controller() {
         // "4 of 5 lights connected" is what it said for the whole 2026-11-03 outage.
-        let line = status_line(4, 5, true);
-        assert!(line.contains("stalled"), "{line}");
-        assert!(!line.contains("connected"), "{line}");
+        for stuck in [false, true] {
+            let line = status_line(4, 5, true, stuck);
+            assert!(line.contains("stalled"), "{line}");
+            assert!(!line.contains("connected"), "{line}");
+        }
+    }
+
+    #[test]
+    fn service_status_line_says_why_missing_lights_are_not_coming_back() {
+        // "2 of 5 lights connected" is all it said from 2026-11-15 to 12-01.
+        assert_eq!(
+            status_line(2, 5, false, true),
+            "running — 2 of 5 lights connected; Bluetooth discovery stuck, missing lights cannot reconnect"
+        );
     }
 }

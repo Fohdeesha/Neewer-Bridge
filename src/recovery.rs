@@ -58,13 +58,20 @@
 //! ([`Problem::ScanBlocked`]): the discovery scan cannot be started at all for
 //! minutes while a light is waiting to be found — a wedged controller, or an
 //! adapter that refuses to power on. (One merely powered OFF is not this case:
-//! btleplug's BlueZ `start_scan` powers the adapter on first.) An adapter
-//! power-cycle resets the controller. See `scan.rs`.
+//! a scan start powers the adapter on first.) An adapter power-cycle resets
+//! the controller. See `scan.rs`.
 //!
 //! And [`Problem::ControllerStalled`]: the controller has stopped passing LE
-//! traffic while every light still reads as connected; and
+//! traffic while every light still reads as connected;
 //! [`Problem::ControllerDeaf`]: it has stopped hearing advertisements, so with
-//! every link gone no light can ever reconnect. See `controller.rs`.
+//! every link gone no light can ever reconnect; and [`Problem::DiscoveryStuck`]:
+//! the kernel's discovery has stuck and no command reaches the controller, so
+//! no missing light can come back. See `controller.rs`.
+//!
+//! Last, [`Problem::LightUnreachable`]: one light that was connected has not
+//! come back for a long time, for no reason any check above can name. That
+//! one gets single steps with no verdict ([`StaleLinkRecovery::recover_step`]):
+//! the light's own reconnect loop is the judge. See `light.rs`.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -125,6 +132,12 @@ pub enum Problem {
     /// The controller has stopped hearing advertisements while no light is
     /// connected, so none can reconnect (`controller.rs`).
     ControllerDeaf,
+    /// Discovery scans are accepted but no command reaches the controller
+    /// (`controller.rs`).
+    DiscoveryStuck,
+    /// A light that was connected has not come back for a long time
+    /// (`light.rs`).
+    LightUnreachable,
 }
 
 impl Problem {
@@ -137,10 +150,35 @@ impl Problem {
     /// back (2026-09-12).
     fn settle_limit(self) -> Duration {
         match self {
-            Problem::StaleRecord | Problem::ScanBlocked => SETTLE,
-            Problem::ControllerStalled | Problem::ControllerDeaf => STALL_SETTLE_LIMIT,
+            Problem::StaleRecord | Problem::ScanBlocked | Problem::LightUnreachable => SETTLE,
+            Problem::ControllerStalled | Problem::ControllerDeaf | Problem::DiscoveryStuck => {
+                STALL_SETTLE_LIMIT
+            }
         }
     }
+}
+
+/// When a recovery request asks whether its problem is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Before any step has run.
+    Before,
+    /// After `step` ran; `first` marks the first look after it, which a judge
+    /// that needs a baseline taken after the step can use.
+    After { step: Step, first: bool },
+}
+
+/// What [`StaleLinkRecovery::recover_step`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// The step ran; whether it helped is the caller's to judge.
+    Ran(Step),
+    /// The step was attempted and failed.
+    Failed(Step),
+    /// The step ran too recently.
+    RateLimited,
+    /// `stale_link_recovery = "off"`, or the step is beyond what the mode allows.
+    Disabled,
 }
 
 /// One rung of the ladder.
@@ -251,18 +289,19 @@ impl StaleLinkRecovery {
     /// record). `still_bad` re-reads the platform's view (true = the problem is
     /// still there: the light still reported connected, or a scan still cannot
     /// start); it is consulted before anything runs and after every step, so no
-    /// step runs for a problem that has already cleared.
+    /// step runs for a problem that has already cleared. It is told which of
+    /// those it is ([`Check`]).
     ///
     /// Episodes are serialised: a second request arriving while a step is in
     /// flight waits, then re-checks — the first one's power-cycle usually
     /// cleared it too.
     pub async fn recover<F, Fut>(&self, problem: Problem, subject: &str, still_bad: F) -> Outcome
     where
-        F: Fn() -> Fut,
+        F: Fn(Check) -> Fut,
         Fut: Future<Output = bool>,
     {
         let mut history = self.state.lock().await;
-        if !still_bad().await {
+        if !still_bad(Check::Before).await {
             return Outcome::AlreadyClear;
         }
         if self.mode == RecoveryMode::Off {
@@ -284,29 +323,17 @@ impl StaleLinkRecovery {
                 Step::RestartDaemon => platform::restart_bluetoothd().await,
             };
             if let Err(e) = attempted {
-                let error = format!("{e:#}");
-                match problem {
-                    Problem::StaleRecord => {
-                        warn!(light = %subject, step = %step, error = %error, "stale link recovery step failed")
-                    }
-                    Problem::ScanBlocked => {
-                        warn!(step = %step, error = %error, "discovery scan recovery step failed")
-                    }
-                    Problem::ControllerStalled => {
-                        warn!(step = %step, error = %error, "controller stall recovery step failed")
-                    }
-                    Problem::ControllerDeaf => {
-                        warn!(step = %step, error = %error, "deaf controller recovery step failed")
-                    }
-                }
+                self.step_failed(problem, subject, step, &e);
                 continue;
             }
             let give_up_at = Instant::now() + problem.settle_limit();
+            let mut first = true;
             loop {
                 tokio::time::sleep(SETTLE).await;
-                if !still_bad().await {
+                if !still_bad(Check::After { step, first }).await {
                     return Outcome::Cleared(step);
                 }
+                first = false;
                 if Instant::now() >= give_up_at {
                     break;
                 }
@@ -318,9 +345,69 @@ impl StaleLinkRecovery {
                 Problem::ControllerDeaf => {
                     warn!(step = %step, "the controller still hears no advertisement and no light has connected after this step")
                 }
+                Problem::DiscoveryStuck => {
+                    warn!(step = %step, "Bluetooth discovery still reaches no controller and no missing light has come back after this step")
+                }
+                Problem::LightUnreachable => warn!(light = %subject, step = %step, "the light is still unreachable after this step"),
             }
         }
         Outcome::StillStale
+    }
+
+    /// Run exactly `step` for `problem`, without judging the result: the
+    /// caller watches for it to work. For a light that has been unreachable a
+    /// long time the light's own reconnect loop is the only judge, and it
+    /// cannot reconnect while this waits. `off` and a step beyond the mode
+    /// (a daemon restart in `adapter`) are [`StepOutcome::Disabled`]; a step
+    /// that ran too recently, for this problem or any other, is
+    /// [`StepOutcome::RateLimited`].
+    pub async fn recover_step(&self, problem: Problem, subject: &str, step: Step) -> StepOutcome {
+        let mut history = self.state.lock().await;
+        if matches!((self.mode, step), (RecoveryMode::Off, _) | (RecoveryMode::Adapter, Step::RestartDaemon)) {
+            return StepOutcome::Disabled;
+        }
+        let now = Instant::now();
+        let (last, gap) = match step {
+            Step::CycleAdapter => (&mut history.last_adapter_cycle, ADAPTER_CYCLE_MIN_GAP),
+            Step::RestartDaemon => (&mut history.last_daemon_restart, DAEMON_RESTART_MIN_GAP),
+        };
+        if !due(*last, now, gap) {
+            return StepOutcome::RateLimited;
+        }
+        *last = Some(now);
+        self.announce(problem, subject, step);
+        let attempted = match step {
+            Step::CycleAdapter => platform::power_cycle_adapter(&self.adapter_id).await,
+            Step::RestartDaemon => platform::restart_bluetoothd().await,
+        };
+        match attempted {
+            Ok(()) => StepOutcome::Ran(step),
+            Err(e) => {
+                self.step_failed(problem, subject, step, &e);
+                StepOutcome::Failed(step)
+            }
+        }
+    }
+
+    /// The line that says a step could not be carried out.
+    fn step_failed(&self, problem: Problem, subject: &str, step: Step, e: &anyhow::Error) {
+        let error = format!("{e:#}");
+        match problem {
+            Problem::StaleRecord => {
+                warn!(light = %subject, step = %step, error = %error, "stale link recovery step failed")
+            }
+            Problem::ScanBlocked => warn!(step = %step, error = %error, "discovery scan recovery step failed"),
+            Problem::ControllerStalled => {
+                warn!(step = %step, error = %error, "controller stall recovery step failed")
+            }
+            Problem::ControllerDeaf => warn!(step = %step, error = %error, "deaf controller recovery step failed"),
+            Problem::DiscoveryStuck => {
+                warn!(step = %step, error = %error, "stuck discovery recovery step failed")
+            }
+            Problem::LightUnreachable => {
+                warn!(light = %subject, step = %step, error = %error, "unreachable light recovery step failed")
+            }
+        }
     }
 
     /// The line that says a step is about to run.
@@ -359,6 +446,23 @@ impl StaleLinkRecovery {
             (Problem::ControllerDeaf, Step::RestartDaemon) => warn!(
                 "deaf controller recovery: restarting bluetoothd (systemd bluetooth.service)"
             ),
+            (Problem::DiscoveryStuck, Step::CycleAdapter) => warn!(
+                adapter = %self.adapter_id,
+                "stuck discovery recovery: power-cycling the Bluetooth adapter \
+                 (every light will drop and reconnect)"
+            ),
+            (Problem::DiscoveryStuck, Step::RestartDaemon) => warn!(
+                "stuck discovery recovery: restarting bluetoothd (systemd bluetooth.service)"
+            ),
+            (Problem::LightUnreachable, Step::CycleAdapter) => warn!(
+                light = %subject, adapter = %self.adapter_id,
+                "unreachable light recovery: power-cycling the Bluetooth adapter \
+                 (every light will drop and reconnect)"
+            ),
+            (Problem::LightUnreachable, Step::RestartDaemon) => warn!(
+                light = %subject,
+                "unreachable light recovery: restarting bluetoothd (systemd bluetooth.service)"
+            ),
         }
     }
 }
@@ -396,14 +500,52 @@ mod platform {
     /// Before the one retry of power-on.
     const POWER_ON_RETRY: Duration = Duration::from_secs(5);
 
+    /// `HCIDEVDOWN`, `_IOW('H', 202, int)`, from `include/net/bluetooth/hci_sock.h`.
+    pub(super) const HCIDEVDOWN: libc::c_ulong = 0x4004_48CA;
+
+    /// Take adapter `index` down the way `hciconfig hciN down` does. Linux's
+    /// ordinary power-off (what BlueZ's `Powered = false` asks for) first stops
+    /// any discovery, and gives up if the controller refuses that, so a
+    /// discovery stuck on a refused inquiry cancel also blocks the power-cycle
+    /// that would clear it: BlueZ answers "Busy" (seen on .28, 2026-12-01). This
+    /// path closes the device without asking the controller anything and
+    /// resets the kernel's discovery state on the way. Needs CAP_NET_ADMIN.
+    fn hci_dev_down(index: u16) -> std::io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        /// `BTPROTO_HCI`.
+        const BTPROTO_HCI: libc::c_int = 1;
+        // SAFETY: plain socket(2) with constant arguments; the result is checked.
+        let fd = unsafe { libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just created, checked, and is owned by nothing else.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: HCIDEVDOWN takes the device index by value; nothing is borrowed.
+        let rc = unsafe { libc::ioctl(sock.as_raw_fd(), HCIDEVDOWN, libc::c_ulong::from(index)) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub async fn power_cycle_adapter(adapter_id: &str) -> Result<()> {
         let path = super::adapter_object_path(adapter_id)?;
+        let index = crate::controller::hci_index(adapter_id);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let conn = Connection::new_system().context("connecting to the system D-Bus")?;
             let proxy = conn.with_proxy("org.bluez", path.as_str(), CALL_TIMEOUT);
-            proxy
-                .set("org.bluez.Adapter1", "Powered", false)
-                .context("powering the adapter off")?;
+            if let Err(e) = proxy.set("org.bluez.Adapter1", "Powered", false) {
+                let refused = anyhow::Error::from(e).context("powering the adapter off");
+                let Some(index) = index else { return Err(refused) };
+                if let Err(down) = hci_dev_down(index) {
+                    return Err(refused.context(format!("taking the device down instead failed too: {down}")));
+                }
+                tracing::warn!(
+                    error = %format!("{refused:#}"),
+                    "the adapter refused to power off; took the device down directly instead"
+                );
+            }
             std::thread::sleep(POWER_OFF_SETTLE);
             let mut powered_on = Ok(());
             for attempt in 1..=2 {
@@ -512,6 +654,15 @@ mod tests {
         assert!(plan(RecoveryMode::Auto, both, t0 - Duration::from_secs(1)).is_empty());
     }
 
+    /// The kernel does whatever the number names, so a wrong one would do
+    /// something else to the adapter, silently. `_IOW('H', 202, int)`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_device_down_ioctl_is_the_kernels() {
+        let iow = |nr: libc::c_ulong| -> libc::c_ulong { (1 << 30) | (4 << 16) | (libc::c_ulong::from(b'H') << 8) | nr };
+        assert_eq!(platform::HCIDEVDOWN, iow(202));
+    }
+
     #[test]
     fn adapter_object_path_accepts_hci_ids_only() {
         assert_eq!(adapter_object_path("hci0").unwrap(), "/org/bluez/hci0");
@@ -528,7 +679,8 @@ mod tests {
         let gate = StaleLinkRecovery::new(RecoveryMode::Auto, "hci0".into());
         let checks = AtomicU32::new(0);
         let outcome = gate
-            .recover(Problem::StaleRecord, "t", || {
+            .recover(Problem::StaleRecord, "t", |check| {
+                assert_eq!(check, Check::Before, "nothing has run yet");
                 checks.fetch_add(1, Ordering::SeqCst);
                 async { false }
             })
@@ -539,7 +691,7 @@ mod tests {
 
         // Off: parks without touching anything, even though the record is stale.
         let gate = StaleLinkRecovery::new(RecoveryMode::Off, "hci0".into());
-        let outcome = gate.recover(Problem::StaleRecord, "t", || async { true }).await;
+        let outcome = gate.recover(Problem::StaleRecord, "t", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::Disabled));
         assert!(gate.state.lock().await.last_adapter_cycle.is_none());
 
@@ -550,7 +702,7 @@ mod tests {
             h.last_adapter_cycle = Some(Instant::now());
             h.last_daemon_restart = Some(Instant::now());
         }
-        let outcome = gate.recover(Problem::StaleRecord, "t", || async { true }).await;
+        let outcome = gate.recover(Problem::StaleRecord, "t", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::RateLimited));
     }
 
@@ -562,18 +714,18 @@ mod tests {
         // never get one each.
         let gate = StaleLinkRecovery::new(RecoveryMode::Adapter, "hci0".into());
         gate.state.lock().await.last_adapter_cycle = Some(Instant::now());
-        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", || async { true }).await;
+        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::RateLimited), "{outcome:?}");
 
         // `off` means hands off for this problem too.
         let gate = StaleLinkRecovery::new(RecoveryMode::Off, "hci0".into());
-        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", || async { true }).await;
+        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::Disabled), "{outcome:?}");
         assert!(gate.state.lock().await.last_adapter_cycle.is_none());
 
         // And a scan that starts on the re-check runs nothing at all.
         let gate = StaleLinkRecovery::new(RecoveryMode::Auto, "hci0".into());
-        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", || async { false }).await;
+        let outcome = gate.recover(Problem::ScanBlocked, "discovery scan", |_| async { false }).await;
         assert!(matches!(outcome, Outcome::AlreadyClear), "{outcome:?}");
         assert!(gate.state.lock().await.last_adapter_cycle.is_none());
     }
@@ -584,19 +736,60 @@ mod tests {
         // power-cycle, and `off` means hands off here too.
         let gate = StaleLinkRecovery::new(RecoveryMode::Adapter, "hci0".into());
         gate.state.lock().await.last_adapter_cycle = Some(Instant::now());
-        let outcome = gate.recover(Problem::ControllerStalled, "controller", || async { true }).await;
+        let outcome = gate.recover(Problem::ControllerStalled, "controller", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::RateLimited), "{outcome:?}");
 
         let gate = StaleLinkRecovery::new(RecoveryMode::Off, "hci0".into());
-        let outcome = gate.recover(Problem::ControllerStalled, "controller", || async { true }).await;
+        let outcome = gate.recover(Problem::ControllerStalled, "controller", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::Disabled), "{outcome:?}");
         assert!(gate.state.lock().await.last_adapter_cycle.is_none());
 
         // Data from a light before anything ran: nothing runs.
         let gate = StaleLinkRecovery::new(RecoveryMode::Auto, "hci0".into());
-        let outcome = gate.recover(Problem::ControllerStalled, "controller", || async { false }).await;
+        let outcome = gate.recover(Problem::ControllerStalled, "controller", |_| async { false }).await;
         assert!(matches!(outcome, Outcome::AlreadyClear), "{outcome:?}");
         assert!(gate.state.lock().await.last_adapter_cycle.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stuck_discovery_shares_the_gate_and_its_rate_limits() {
+        let gate = StaleLinkRecovery::new(RecoveryMode::Adapter, "hci0".into());
+        gate.state.lock().await.last_adapter_cycle = Some(Instant::now());
+        let outcome = gate.recover(Problem::DiscoveryStuck, "controller", |_| async { true }).await;
+        assert!(matches!(outcome, Outcome::RateLimited), "{outcome:?}");
+
+        let gate = StaleLinkRecovery::new(RecoveryMode::Off, "hci0".into());
+        let outcome = gate.recover(Problem::DiscoveryStuck, "controller", |_| async { true }).await;
+        assert!(matches!(outcome, Outcome::Disabled), "{outcome:?}");
+        assert!(gate.state.lock().await.last_adapter_cycle.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_single_step_follows_the_mode_and_the_shared_rate_limits() {
+        // `off` runs nothing; `adapter` never restarts the daemon.
+        let gate = StaleLinkRecovery::new(RecoveryMode::Off, "hci0".into());
+        for step in [Step::CycleAdapter, Step::RestartDaemon] {
+            assert_eq!(gate.recover_step(Problem::LightUnreachable, "TL21C", step).await, StepOutcome::Disabled);
+        }
+        let gate = StaleLinkRecovery::new(RecoveryMode::Adapter, "hci0".into());
+        assert_eq!(
+            gate.recover_step(Problem::LightUnreachable, "TL21C", Step::RestartDaemon).await,
+            StepOutcome::Disabled
+        );
+        assert!(gate.state.lock().await.last_daemon_restart.is_none());
+
+        // A cycle another problem ran a moment ago counts here too.
+        let gate = StaleLinkRecovery::new(RecoveryMode::Auto, "hci0".into());
+        gate.state.lock().await.last_adapter_cycle = Some(Instant::now());
+        assert_eq!(
+            gate.recover_step(Problem::LightUnreachable, "TL21C", Step::CycleAdapter).await,
+            StepOutcome::RateLimited
+        );
+        gate.state.lock().await.last_daemon_restart = Some(Instant::now());
+        assert_eq!(
+            gate.recover_step(Problem::LightUnreachable, "TL21C", Step::RestartDaemon).await,
+            StepOutcome::RateLimited
+        );
     }
 
     #[test]
@@ -604,11 +797,14 @@ mod tests {
         // The other two re-check once, at SETTLE, as they always have.
         assert_eq!(Problem::StaleRecord.settle_limit(), SETTLE);
         assert_eq!(Problem::ScanBlocked.settle_limit(), SETTLE);
+        assert_eq!(Problem::LightUnreachable.settle_limit(), SETTLE);
         // Long enough for the slowest measured reconnect after a power-cycle
         // (49 s), since escalating too early restarts bluetoothd for nothing.
         assert!(Problem::ControllerStalled.settle_limit() > Duration::from_secs(49));
         // A deaf controller is judged cleared by a light reconnecting, too.
         assert!(Problem::ControllerDeaf.settle_limit() > Duration::from_secs(49));
+        // A stuck discovery needs scans after the step, one every ~23 s.
+        assert!(Problem::DiscoveryStuck.settle_limit() > Duration::from_secs(49));
     }
 
     #[tokio::test]
@@ -623,7 +819,7 @@ mod tests {
         drop(first);
 
         let next_run = StaleLinkRecovery::with_history(RecoveryMode::Adapter, "hci1".into(), history.clone());
-        let outcome = next_run.recover(Problem::ScanBlocked, "discovery scan", || async { true }).await;
+        let outcome = next_run.recover(Problem::ScanBlocked, "discovery scan", |_| async { true }).await;
         assert!(matches!(outcome, Outcome::RateLimited), "{outcome:?}");
 
         // `new` still gives a gate a history of its own.

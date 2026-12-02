@@ -34,10 +34,15 @@
 //!   fleet-wide recovery gate, and the light is parked off the bus until the
 //!   record clears — see [`LightActor::stale_link`].
 //!
+//! - **a light that stays lost:** one that was connected and has not come back
+//!   for [`LOST_RESET_AFTER`] gets an adapter reset, and one more later, for
+//!   faults no other check can name — see [`Outage`].
+//!
 //! Because binding is by MAC and the actor exists for the whole process
 //! lifetime, the DMX→light mapping is stable regardless of power-on/discovery
 //! order — a light that's currently absent simply keeps retrying.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,8 +60,140 @@ use crate::driver::Driver;
 use crate::profile::Profile;
 use crate::protocol::replies::{self, Reply};
 use crate::protocol::{queries, LightState, Mode};
-use crate::recovery::{Outcome, Problem, StaleLinkRecovery};
+use crate::recovery::{Outcome, Problem, RecoveryMode, StaleLinkRecovery, Step, StepOutcome};
 use crate::scan::ScanCoordinator;
+
+/// How long a light that was connected may stay unreachable before the bridge
+/// resets the adapter for it. Longer than any outage the weakest link here has
+/// recovered from by itself (the TL21C's longest ordinary ones were 31 and 34
+/// minutes, 2026-11-12, so a reset at 20 costs it one at worst), far shorter
+/// than the faults that never cleared on their own: the TL21C locked out for 3
+/// days on 2026-11-07 and for 18 days from 11-13, the TL97C for 2 days from
+/// 11-29.
+pub const LOST_RESET_AFTER: Duration = Duration::from_secs(20 * 60);
+/// How long after the first reset the second one runs, if the light is still
+/// not back.
+pub const LOST_RESET_AGAIN: Duration = Duration::from_secs(2 * 3600);
+/// Resets per outage. A light that is simply switched off costs the others two
+/// short drops and then nothing more.
+pub const LOST_MAX_RESETS: u32 = 2;
+/// After a reset was refused as too soon, how long before asking again.
+const LOST_RETRY: Duration = Duration::from_secs(30);
+
+/// One light's outage, for the reset of a light that stays lost.
+///
+/// Every check in the bridge names a fault it can prove: a stale record, a
+/// scan that cannot start, a stalled, deaf or stuck controller. Twice a light
+/// stayed unreachable for days while the others worked and none of them could
+/// say why (2026-11-07, and 11-13 until the stuck discovery was understood).
+/// An adapter power-cycle resets everything below BlueZ, so a light that was
+/// connected earlier in this process, is still being heard advertising, and
+/// has not got back in for [`LOST_RESET_AFTER`] gets one, and another
+/// [`LOST_RESET_AGAIN`] later (a bluetoothd restart, in `auto`), and then no
+/// more until it comes back. Each drops the other lights for a few seconds;
+/// they hold what they show and reconnect.
+///
+/// A light that has gone quiet (switched off, battery flat, carried out of
+/// range) is not the stack's fault, and a reset would only drop the others
+/// for nothing: it gets one line in the log and no reset, however long it
+/// stays away. "Heard" is the controller's own advertising reports
+/// ([`crate::controller::Heard`]), taken while the bridge scans for it.
+///
+/// Kept per MAC in [`Outages`], which outlives the bridge's in-process
+/// restarts, so a restart does not hand a lost light a fresh budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outage {
+    /// The light has had a session in this process.
+    pub ever_connected: bool,
+    /// When it was lost; `None` while connected.
+    pub since: Option<Instant>,
+    /// When it was first heard advertising during this outage.
+    pub heard_from: Option<Instant>,
+    /// The line saying it has gone quiet has been logged.
+    pub quiet_noted: bool,
+    /// Resets run for this outage.
+    pub resets: u32,
+    /// When the last one ran, or was last refused.
+    pub last: Option<Instant>,
+    /// No reset before this (one was refused as too soon).
+    pub not_before: Option<Instant>,
+    /// The line saying the bridge has stopped resetting for this outage has
+    /// been logged.
+    pub gave_up: bool,
+}
+
+/// Every light's [`Outage`], by normalised MAC, for the life of the process.
+pub type Outages = Arc<std::sync::Mutex<HashMap<String, Outage>>>;
+
+impl Outage {
+    /// The light is connected. Returns the outage that ended, if one was
+    /// running.
+    pub fn connected(&mut self) -> Option<Outage> {
+        let ended = self.since.is_some().then_some(*self);
+        *self = Outage { ever_connected: true, ..Outage::default() };
+        ended
+    }
+
+    /// The light is not connected at `now`. An outage starts only for a light
+    /// that has been connected before: one that is switched off from the start
+    /// is not lost, it was never found.
+    pub fn not_connected(&mut self, now: Instant) {
+        if self.ever_connected && self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+
+    /// The light was last heard advertising at `at` (from the controller's
+    /// reports): if that is during this outage and the first time, note it.
+    pub fn heard(&mut self, at: Option<Instant>) {
+        if let (Some(since), Some(at), None) = (self.since, at, self.heard_from) {
+            if at >= since {
+                self.heard_from = Some(at);
+            }
+        }
+    }
+
+    /// The number (1-based) of the reset due at `now`, if one is: only for a
+    /// light heard advertising, [`LOST_RESET_AFTER`] after it was first heard.
+    /// Pure.
+    pub fn reset_due(&self, now: Instant) -> Option<u32> {
+        let heard_from = self.heard_from?;
+        if self.resets >= LOST_MAX_RESETS || self.not_before.is_some_and(|t| now < t) {
+            return None;
+        }
+        let (from, wait) = match self.last {
+            Some(last) if self.resets > 0 => (last, LOST_RESET_AGAIN),
+            _ => (heard_from, LOST_RESET_AFTER),
+        };
+        (now.saturating_duration_since(from) >= wait).then_some(self.resets + 1)
+    }
+
+    /// Whether to say, once, that the light has been gone [`LOST_RESET_AFTER`]
+    /// without being heard. Pure.
+    pub fn quiet_due(&self, now: Instant) -> bool {
+        self.heard_from.is_none()
+            && !self.quiet_noted
+            && self.since.is_some_and(|t| now.saturating_duration_since(t) >= LOST_RESET_AFTER)
+    }
+
+    /// Whether every reset has been spent and the last one has had its time,
+    /// so the bridge says once that it has stopped. Pure.
+    pub fn spent(&self, now: Instant) -> bool {
+        self.since.is_some()
+            && !self.gave_up
+            && self.resets >= LOST_MAX_RESETS
+            && self.last.is_some_and(|t| now.saturating_duration_since(t) >= LOST_RESET_AGAIN)
+    }
+}
+
+/// Which step reset number `n` takes: the adapter power-cycle first, then in
+/// `auto` the daemon restart. Pure.
+pub fn lost_reset_step(mode: RecoveryMode, n: u32) -> Step {
+    match mode {
+        RecoveryMode::Auto if n >= 2 => Step::RestartDaemon,
+        _ => Step::CycleAdapter,
+    }
+}
 
 /// How long to wait before the next write so it lands at least `gap` after
 /// the previous one (`last`), see [`MIN_WRITE_GAP`]. Pure, so the spacing is
@@ -292,6 +429,10 @@ pub struct LightActor {
     /// The startup baseline and until when to hold it back (see
     /// [`holding_baseline`]); `None` when this run carried a real state over.
     hold_baseline: Option<(LightState, Instant)>,
+    /// Every light's outage, shared and kept across restarts (see [`Outage`]).
+    outages: Outages,
+    /// When each light was last heard advertising (see [`Outage`]).
+    heard: Arc<crate::controller::Heard>,
 }
 
 impl LightActor {
@@ -307,8 +448,116 @@ impl LightActor {
         scan: Arc<ScanCoordinator>,
         recovery: Arc<StaleLinkRecovery>,
         hold_baseline: Option<(LightState, Instant)>,
+        outages: Outages,
+        heard: Arc<crate::controller::Heard>,
     ) -> Self {
-        Self { cfg, label, adapter, rx, flush_hz, probe_secs, refresh_secs, scan, recovery, hold_baseline }
+        Self {
+            cfg,
+            label,
+            adapter,
+            rx,
+            flush_hz,
+            probe_secs,
+            refresh_secs,
+            scan,
+            recovery,
+            hold_baseline,
+            outages,
+            heard,
+        }
+    }
+
+    /// Run `f` on this light's [`Outage`].
+    fn with_outage<T>(&self, f: impl FnOnce(&mut Outage) -> T) -> T {
+        let mut all = self.outages.lock().unwrap_or_else(|p| p.into_inner());
+        f(all.entry(crate::config::normalize_mac(&self.cfg.mac)).or_default())
+    }
+
+    /// The light connected: close its outage, saying how long it lasted if it
+    /// was long enough to matter.
+    fn outage_over(&self, label: &str) {
+        let Some(ended) = self.with_outage(Outage::connected) else { return };
+        let lost = ended.since.map(|t| t.elapsed()).unwrap_or_default();
+        if ended.resets > 0 || lost >= LOST_RESET_AFTER {
+            info!(light = %label, lost_secs = lost.as_secs(), adapter_resets = ended.resets, "back after a long outage");
+        }
+    }
+
+    /// The light is not connected. If it has been gone long enough, reset the
+    /// adapter for it (see [`Outage`]). Linux only: the steps exist only there.
+    async fn outage_check(&self, label: &str) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let now = Instant::now();
+        let last_heard = parse_mac(&self.cfg.mac).ok().and_then(|mac| self.heard.last(mac));
+        let (due, spent, quiet, since, retrying) = self.with_outage(|o| {
+            o.not_connected(now);
+            o.heard(last_heard);
+            let spent = o.spent(now);
+            if spent {
+                o.gave_up = true;
+            }
+            let quiet = o.quiet_due(now);
+            if quiet {
+                o.quiet_noted = true;
+            }
+            (o.reset_due(now), spent, quiet, o.since, o.not_before.is_some())
+        });
+        let lost_secs = since.map(|t| now.saturating_duration_since(t).as_secs()).unwrap_or_default();
+        if quiet {
+            warn!(
+                light = %label, lost_secs,
+                "this light has not been heard advertising since it was lost — it looks switched off, \
+                 out of battery or out of range, so the bridge leaves the adapter alone and keeps \
+                 looking for it"
+            );
+        }
+        if spent {
+            error!(
+                light = %label, lost_secs, adapter_resets = LOST_MAX_RESETS,
+                "this light is still unreachable after every reset the bridge will do for it — it \
+                 keeps trying to reconnect, but check that it is powered on, in range, and not held \
+                 by the phone app"
+            );
+        }
+        let Some(n) = due else { return };
+        let step = lost_reset_step(self.recovery.mode(), n);
+        // Once per reset, not on every retry while the gate says "too soon".
+        if !retrying {
+            error!(
+                light = %label, lost_secs, reset = n, of = LOST_MAX_RESETS, step = %step,
+                "this light is advertising but has not got back in since it was lost, and nothing \
+                 else explains it — resetting the Bluetooth stack for it"
+            );
+        }
+        let outcome = self.recovery.recover_step(Problem::LightUnreachable, label, step).await;
+        let now = Instant::now();
+        self.with_outage(|o| match outcome {
+            StepOutcome::Ran(_) | StepOutcome::Failed(_) => {
+                o.resets += 1;
+                o.last = Some(now);
+                o.not_before = None;
+            }
+            StepOutcome::RateLimited => o.not_before = Some(now + LOST_RETRY),
+            StepOutcome::Disabled => {
+                o.resets = LOST_MAX_RESETS;
+                o.last = Some(now);
+                o.gave_up = true;
+            }
+        });
+        match outcome {
+            StepOutcome::Ran(step) => info!(light = %label, step = %step, "reset done; the light keeps trying to reconnect"),
+            StepOutcome::Failed(_) => {}
+            StepOutcome::RateLimited => {
+                debug!(light = %label, "a reset ran moments ago for something else; asking again shortly")
+            }
+            StepOutcome::Disabled => warn!(
+                light = %label, mode = %self.recovery.mode(),
+                "not resetting the Bluetooth stack for this light: stale_link_recovery does not allow \
+                 it — reset it by hand (`btmgmt power off`, `btmgmt power on`) if it does not come back"
+            ),
+        }
     }
 
     fn label(&self) -> String {
@@ -324,6 +573,9 @@ impl LightActor {
         let mut reconnect_count: u64 = 0;
 
         loop {
+            // Not connected (yet, or again): a light that stays lost gets a
+            // reset in time (see `Outage`).
+            self.outage_check(&label).await;
             // Request the discovery scan for exactly as long as this light is
             // disconnected. The coordinator scans only while ≥1 such request is
             // outstanding (and even then in bursts), so a fully-connected fleet
@@ -347,6 +599,7 @@ impl LightActor {
             match ble::connect_and_verify(&peripheral).await {
                 Ok(chars) => {
                     info!(light = %label, "connected");
+                    self.outage_over(&label);
                     // Connected: drop the discovery request for the whole session
                     // (re-acquired on the next loop iteration if the link drops).
                     searching = None;
@@ -460,7 +713,7 @@ impl LightActor {
             "the platform still reports this light connected but its link is gone and the \
              disconnect request never completed (stale device record) — starting recovery"
         );
-        let still_stale = || ble::is_connected(p);
+        let still_stale = |_| ble::is_connected(p);
         let mut outcome = self.recovery.recover(Problem::StaleRecord, label, still_stale).await;
         let parked_at = Instant::now();
         let mut next_report = STALE_REPORT;
@@ -559,6 +812,8 @@ impl LightActor {
                     return found;
                 }
                 Ok(None) => {
+                    // A light that stays lost may be one nothing can find.
+                    self.outage_check(&label).await;
                     if !announced {
                         announced = true;
                         info!(
@@ -976,6 +1231,138 @@ mod tests {
 
     fn state(power: bool, seed: bool) -> LightState {
         LightState { power, seed, ..LightState::default() }
+    }
+
+    #[test]
+    fn a_light_never_connected_is_never_lost() {
+        // The TL60, switched off from the start: it was never found, so no
+        // reset is ever due for it, however long it stays away.
+        let t0 = Instant::now();
+        let mut o = Outage::default();
+        for s in (0..200_000u64).step_by(2) {
+            o.not_connected(t0 + Duration::from_secs(s));
+            assert_eq!(o.reset_due(t0 + Duration::from_secs(s)), None);
+            assert!(!o.spent(t0 + Duration::from_secs(s)));
+        }
+    }
+
+    #[test]
+    fn a_light_whose_battery_died_never_costs_the_others_a_reset() {
+        // Connected, then gone and silent: switched off, battery flat, carried
+        // away. Nothing the stack can fix, so no reset, ever; one line in the
+        // log once it has been gone LOST_RESET_AFTER.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        o.connected();
+        o.not_connected(at(0));
+        // Heard only before it was lost: that is not hearing it now.
+        o.heard(Some(at(0) - Duration::from_secs(1)));
+        assert_eq!(o.heard_from, None);
+        assert!(!o.quiet_due(at(LOST_RESET_AFTER.as_secs() - 1)));
+        assert!(o.quiet_due(at(LOST_RESET_AFTER.as_secs())));
+        o.quiet_noted = true;
+        for s in (0..30 * 86_400u64).step_by(2) {
+            o.heard(None);
+            assert_eq!(o.reset_due(at(s)), None, "at {s} s");
+            assert!(!o.quiet_due(at(s)), "said once");
+            assert!(!o.spent(at(s)));
+        }
+    }
+
+    #[test]
+    fn a_light_heard_again_later_gets_its_resets_counted_from_then() {
+        // New batteries an hour in, and it still cannot get back in.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        o.connected();
+        o.not_connected(at(0));
+        o.heard(Some(at(3_600)));
+        o.heard(Some(at(3_700)));
+        assert_eq!(o.heard_from, Some(at(3_600)), "the first time counts");
+        assert_eq!(o.reset_due(at(3_600 + LOST_RESET_AFTER.as_secs() - 1)), None);
+        assert_eq!(o.reset_due(at(3_600 + LOST_RESET_AFTER.as_secs())), Some(1));
+        assert!(!o.quiet_due(at(3_700)), "heard, so not quiet");
+    }
+
+    #[test]
+    fn a_lost_light_gets_two_resets_and_then_none() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        assert_eq!(o.connected(), None, "a first connect ends no outage");
+        // Lost at 100 s and heard advertising straight away. Every check after
+        // that keeps the outage's start.
+        o.not_connected(at(100));
+        o.heard(Some(at(100)));
+        o.not_connected(at(500));
+        assert_eq!(o.since, Some(at(100)));
+        let first = 100 + LOST_RESET_AFTER.as_secs();
+        assert_eq!(o.reset_due(at(first - 1)), None);
+        assert_eq!(o.reset_due(at(first)), Some(1));
+        o.resets = 1;
+        o.last = Some(at(first));
+        // The second waits LOST_RESET_AGAIN from the first, not from the loss.
+        let second = first + LOST_RESET_AGAIN.as_secs();
+        assert_eq!(o.reset_due(at(second - 1)), None);
+        assert_eq!(o.reset_due(at(second)), Some(2));
+        o.resets = 2;
+        o.last = Some(at(second));
+        // No third, ever.
+        assert_eq!(o.reset_due(at(second * 100)), None);
+        // The bridge says so once the last reset has had its time.
+        assert!(!o.spent(at(second + 60)));
+        assert!(o.spent(at(second + LOST_RESET_AGAIN.as_secs())));
+        o.gave_up = true;
+        assert!(!o.spent(at(second * 100)), "said once");
+    }
+
+    #[test]
+    fn coming_back_ends_the_outage_and_restores_the_budget() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut o = Outage::default();
+        o.connected();
+        o.not_connected(at(0));
+        o.heard(Some(at(5)));
+        o.resets = 2;
+        o.last = Some(at(9_000));
+        o.gave_up = true;
+        let ended = o.connected().expect("an outage was running");
+        assert_eq!((ended.since, ended.resets), (Some(at(0)), 2));
+        assert_eq!(o, Outage { ever_connected: true, ..Outage::default() });
+        // The next loss is a new outage with both resets available again, and
+        // it has to be heard again: the last outage's hearing does not carry.
+        o.not_connected(at(10_000));
+        assert_eq!(o.reset_due(at(10_000) + LOST_RESET_AFTER), None);
+        o.heard(Some(at(10_000)));
+        assert_eq!(o.reset_due(at(10_000) + LOST_RESET_AFTER), Some(1));
+    }
+
+    #[test]
+    fn a_reset_refused_as_too_soon_is_asked_for_again_later() {
+        let t0 = Instant::now();
+        let mut o = Outage::default();
+        o.connected();
+        o.not_connected(t0);
+        o.heard(Some(t0));
+        let due = t0 + LOST_RESET_AFTER;
+        o.not_before = Some(due + LOST_RETRY);
+        assert_eq!(o.reset_due(due), None);
+        assert_eq!(o.reset_due(due + LOST_RETRY), Some(1));
+    }
+
+    #[test]
+    fn the_second_reset_restarts_the_daemon_only_where_the_mode_allows() {
+        assert_eq!(lost_reset_step(RecoveryMode::Auto, 1), Step::CycleAdapter);
+        assert_eq!(lost_reset_step(RecoveryMode::Auto, 2), Step::RestartDaemon);
+        assert_eq!(lost_reset_step(RecoveryMode::Adapter, 1), Step::CycleAdapter);
+        assert_eq!(lost_reset_step(RecoveryMode::Adapter, 2), Step::CycleAdapter);
+        // The TL21C's ordinary outages (31 and 34 min at worst) cost at most
+        // one reset; the multi-day ones get both within a few hours.
+        assert!(LOST_RESET_AFTER < Duration::from_secs(31 * 60));
+        assert!(LOST_RESET_AFTER + LOST_RESET_AGAIN < Duration::from_secs(3 * 3600));
     }
 
     #[test]

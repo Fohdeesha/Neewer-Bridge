@@ -71,6 +71,13 @@ restarting it over and over; `journalctl -u neewer-bridge` says what's wrong.
 To upgrade, install the newer `.deb` the same way. `apt remove` keeps your
 config, `apt purge` deletes it.
 
+The package also sets `ControllerMode = le` in `/etc/bluetooth/main.conf`,
+which turns classic Bluetooth off (the lights are Bluetooth LE only, and the
+classic side has wedged scanning on cheap adapters). Classic devices such as
+headphones won't work on that adapter while it's set. Removing the package
+takes the line out again, and a `ControllerMode` you set yourself is left
+alone.
+
 ## Commands
 
 Run `neewer-bridge <command> --help` for the flags on each.
@@ -280,6 +287,13 @@ for each source.
   logs it, and power-cycles the adapter or, if needed, restarts bluetoothd (see
   `stale_link_recovery`). By hand: `btmgmt power off`, `btmgmt power on`,
   `systemctl restart bluetooth`.
+- **Some lights work, but one that dropped never comes back.** If the log says
+  `Bluetooth discovery is stuck`, Linux has stopped scanning, so nothing that
+  drops can reconnect; the bridge power-cycles the adapter after three minutes.
+  A light that is still advertising but hasn't got back in for 20 minutes, for
+  no reason the bridge can name, gets an adapter power-cycle too, and a
+  bluetoothd restart two hours later. A light that has gone quiet (off, flat
+  battery, out of range) is left alone; the log says so.
 
 ## Building from source
 

@@ -5,7 +5,44 @@
 # outside dpkg's own file list: the live config (made by postinst) and the log
 # directory (made by the unit's LogsDirectory=). Anything else an admin put in
 # /etc/neewer-bridge stays, and so does the directory then.
+#
+# Both take out the ControllerMode line postinst added to bluetoothd's config.
 set -e
+
+BT_CONF=/etc/bluetooth/main.conf
+# Must match postinst exactly.
+BT_MARK="# Added by neewer-bridge: classic Bluetooth off (Neewer lights are LE only). Removing the package takes this out."
+
+# Take out the marker and the ControllerMode line right after it, nothing
+# else. Returns 1, leaving the file as it was, if that cannot be done cleanly:
+# a removal must not fail over this.
+unset_le_only() {
+    tmp="$BT_CONF.neewer-bridge-tmp"
+    before=$(awk 'END { print NR }' "$BT_CONF") || return 1
+    if awk -v mark="$BT_MARK" '
+            drop { drop = 0; if ($0 ~ /^[ \t]*ControllerMode[ \t]*=/) next }
+            $0 == mark { drop = 1; next }
+            { print }' "$BT_CONF" > "$tmp" \
+        && [ "$(awk 'END { print NR }' "$tmp")" -eq $((before - 2)) ] \
+        && ! grep -qxF "$BT_MARK" "$tmp" \
+        && chmod --reference="$BT_CONF" "$tmp" \
+        && chown --reference="$BT_CONF" "$tmp" \
+        && mv -f "$tmp" "$BT_CONF"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    echo "neewer-bridge: could not take ControllerMode = le out of $BT_CONF; remove the line under \"$BT_MARK\" by hand." >&2
+    return 1
+}
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -f "$BT_CONF" ] && grep -qxF "$BT_MARK" "$BT_CONF" && unset_le_only; then
+        echo "neewer-bridge: took ControllerMode = le out of $BT_CONF again."
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet bluetooth.service; then
+            deb-systemd-invoke restart bluetooth.service >/dev/null || true
+        fi
+    fi
+fi
 
 if [ "$1" = "purge" ]; then
     rm -f /etc/neewer-bridge/config.toml /etc/neewer-bridge/config.toml.dpkg-tmp
