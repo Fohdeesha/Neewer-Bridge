@@ -34,6 +34,12 @@
 //!   fleet-wide recovery gate, and the light is parked off the bus until the
 //!   record clears — see [`LightActor::stale_link`].
 //!
+//!   The same parking serves a record proven stale from below: the kernel has
+//!   had no working link to a light for [`HALF_CLOSED_AFTER`] while the
+//!   platform still reports it connected (a short controller stall left two
+//!   lights that way on 2026-12-09) — see [`LinkWatch`]. That one goes straight
+//!   to the gate, without a disconnect the platform could leave unanswered.
+//!
 //! - **a light that stays lost:** one that was connected and has not come back
 //!   for [`LOST_RESET_AFTER`] gets an adapter reset, and one more later, for
 //!   faults no other check can name — see [`Outage`].
@@ -56,6 +62,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::ble::{self, DisconnectOutcome, NeewerChars};
 use crate::config::{parse_mac, LightCfg};
+use crate::controller::{KernelLinks, LinkReading, LinkView, BT_DISCONN};
 use crate::driver::Driver;
 use crate::profile::Profile;
 use crate::protocol::replies::{self, Reply};
@@ -186,6 +193,112 @@ impl Outage {
             && self.resets >= LOST_MAX_RESETS
             && self.last.is_some_and(|t| now.saturating_duration_since(t) >= LOST_RESET_AGAIN)
     }
+}
+
+/// How long the kernel may hold no working link to a light whose session is
+/// live, and which the platform still reports connected, before the platform's
+/// record counts as stale. A link the kernel is closing normally is gone within
+/// the link's supervision timeout (4 s for these lights; the most the standard
+/// allows is 32 s), and a record the kernel has already reaped is corrected by
+/// BlueZ within milliseconds. On 2026-12-09 the state outlived both by hours.
+pub const HALF_CLOSED_AFTER: Duration = Duration::from_secs(30);
+/// How often a session compares the kernel's view of its link with the
+/// platform's. Free: it reads the list the controller check keeps.
+const LINK_CHECK: Duration = Duration::from_secs(5);
+
+/// What one reading of the kernel's connection list means for a session. See
+/// [`LinkWatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkEdge {
+    /// The kernel has a working link to the light, or nothing says otherwise.
+    Fine,
+    /// No working link in the kernel since a while back, not long enough yet.
+    Doubtful,
+    /// No working link in the kernel for `down_for`: the platform's "connected"
+    /// is stale.
+    Gone { down_for: Duration, state: Option<u16> },
+}
+
+/// Turns the kernel's readings of one session's link into a verdict. Pure: the
+/// readings carry their own time, and only a NEW reading moves it, so a light
+/// that checks twice between two reads is not counted twice. A reading that is
+/// missing (too old, unreadable, off Linux) neither starts nor ends a run, the
+/// same rule the adapter presence check follows.
+#[derive(Debug, Default)]
+struct LinkWatch {
+    down_since: Option<Instant>,
+    last_at: Option<Instant>,
+}
+
+impl LinkWatch {
+    fn observe(&mut self, reading: Option<LinkReading>, limit: Duration) -> LinkEdge {
+        let unchanged = if self.down_since.is_some() { LinkEdge::Doubtful } else { LinkEdge::Fine };
+        let Some(r) = reading else { return unchanged };
+        if self.last_at.is_some_and(|t| r.at <= t) {
+            return unchanged;
+        }
+        self.last_at = Some(r.at);
+        match r.view {
+            LinkView::Up => {
+                self.down_since = None;
+                LinkEdge::Fine
+            }
+            LinkView::Down { state } => {
+                let since = *self.down_since.get_or_insert(r.at);
+                let down_for = r.at.saturating_duration_since(since);
+                if down_for >= limit {
+                    LinkEdge::Gone { down_for, state }
+                } else {
+                    LinkEdge::Doubtful
+                }
+            }
+        }
+    }
+}
+
+/// Why a session ended with the light's platform record stale: the kernel had
+/// no working link to it while the platform still reported it connected, so
+/// every command went nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalfClosed {
+    pub down_for: Duration,
+    /// The kernel's state for the link, or `None` when it held none at all.
+    pub state: Option<u16>,
+}
+
+impl std::fmt::Display for HalfClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let link = match self.state {
+            None => "holds no connection to it at all".to_string(),
+            Some(BT_DISCONN) => "has its connection stuck closing".to_string(),
+            Some(s) => format!("has its connection in state {s}"),
+        };
+        write!(
+            f,
+            "the kernel {link} and has carried nothing to it for {} s, while the platform still \
+             reports it connected",
+            self.down_for.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for HalfClosed {}
+
+/// Whether a light's platform record is still stale: the platform says
+/// connected, and the kernel does not hold a working link to it. With no
+/// kernel reading to go by (off Linux, unreadable) the platform's word stands,
+/// as it did before 1.11.2. Pure.
+fn record_stale(platform_connected: bool, kernel: Option<LinkView>) -> bool {
+    platform_connected && kernel != Some(LinkView::Up)
+}
+
+/// What made a light's platform record stale (it decides the log line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// A disconnect went unanswered, twice.
+    DisconnectHung,
+    /// The kernel has no working link while the platform says connected.
+    KernelLinkGone,
 }
 
 /// Which step reset number `n` takes: the adapter power-cycle first, then in
@@ -435,6 +548,9 @@ pub struct LightActor {
     outages: Outages,
     /// When each light was last heard advertising (see [`Outage`]).
     heard: Arc<crate::controller::Heard>,
+    /// The kernel's connection list, for the half-closed-link check (see
+    /// [`LinkWatch`]).
+    links: Arc<KernelLinks>,
 }
 
 impl LightActor {
@@ -452,6 +568,7 @@ impl LightActor {
         hold_baseline: Option<(LightState, Instant)>,
         outages: Outages,
         heard: Arc<crate::controller::Heard>,
+        links: Arc<KernelLinks>,
     ) -> Self {
         Self {
             cfg,
@@ -466,7 +583,36 @@ impl LightActor {
             hold_baseline,
             outages,
             heard,
+            links,
         }
+    }
+
+    /// This light's MAC (validated at config load).
+    fn mac(&self) -> [u8; 6] {
+        parse_mac(&self.cfg.mac).expect("validated mac")
+    }
+
+    /// Whether the platform's record of this light is still stale, for the
+    /// recovery gate and the parked loop (see [`record_stale`]). Where the
+    /// kernel's connection list is being read, it is asked too, with a reading
+    /// taken after this check began: a light that reconnected by itself in the
+    /// seconds after a power-cycle (BlueZ re-arms its auto-connect) is
+    /// connected for real, and must not read as a record that survived the
+    /// step, which would earn a needless bluetoothd restart.
+    async fn still_stale(&self, p: &Peripheral) -> bool {
+        if !ble::is_connected(p).await {
+            return false;
+        }
+        record_stale(true, self.fresh_link(Instant::now()).await)
+    }
+
+    /// The kernel's view of this light's link from a reading taken at or
+    /// after `asked` (see [`KernelLinks::fresh_list`]). `None` when there is
+    /// no such reading: the list is not being read (off Linux, unreadable), or
+    /// none came in time.
+    async fn fresh_link(&self, asked: Instant) -> Option<LinkView> {
+        let conns = self.links.fresh_list(asked).await?;
+        Some(crate::controller::link_view(&conns, self.mac()))
     }
 
     /// Run `f` on this light's [`Outage`].
@@ -598,6 +744,7 @@ impl LightActor {
                 Driver::resolve(&self.cfg.driver, profile, mac_bytes, resolve_name, self.cfg.cmd_type);
             info!(light = %label, ble_name = %name, driver = driver.label(), rssi = ?discovery_rssi, "connecting");
 
+            let mut half_closed = false;
             match ble::connect_and_verify(&peripheral).await {
                 Ok(chars) => {
                     info!(light = %label, "connected");
@@ -614,30 +761,49 @@ impl LightActor {
                     if let Err(e) =
                         self.session(&label, &peripheral, &chars, &driver, discovery_rssi).await
                     {
-                        warn!(light = %label, error = %format!("{e:#}"), "session ended; will reconnect");
+                        match e.downcast_ref::<HalfClosed>() {
+                            Some(gone) => {
+                                half_closed = true;
+                                error!(
+                                    light = %label, down_secs = gone.down_for.as_secs(),
+                                    kernel_state = ?gone.state,
+                                    "the kernel has dropped this light's link but the platform still \
+                                     reports it connected — every command sent to it is going nowhere"
+                                );
+                            }
+                            None => warn!(light = %label, error = %format!("{e:#}"), "session ended; will reconnect"),
+                        }
                     }
                     drop(live);
                 }
                 Err(e) => warn!(light = %label, error = %format!("{e:#}"), "connect/verify failed"),
             }
 
-            // Release the link so the OS doesn't keep a half-open handle. Bounded,
-            // and the one outcome that must never be retried is handled here: a
-            // disconnect the platform never answers means its record of this
-            // light is stale, and every further attempt would leak a D-Bus reply
-            // slot the session never gets back (recovery.rs has the whole story).
-            match ble::disconnect_outcome(&peripheral).await {
-                DisconnectOutcome::Done => {}
-                DisconnectOutcome::Failed(e) => {
-                    debug!(light = %label, error = %format!("{e:#}"), "disconnect returned an error (ignored)")
-                }
-                DisconnectOutcome::Hung => {
-                    // Nothing to discover while the platform insists the light
-                    // is connected — scanning would not help, so release the
-                    // request before parking.
-                    drop(searching.take());
-                    if self.confirm_stale(&label, &peripheral).await {
-                        self.stale_link(&label, &peripheral).await;
+            if half_closed {
+                // The record is proven stale from below, so no disconnect: on
+                // such a record the platform may never answer one. Nothing to
+                // discover either while it insists the light is connected.
+                drop(searching.take());
+                self.stale_link(&label, &peripheral, Stale::KernelLinkGone).await;
+            } else {
+                // Release the link so the OS doesn't keep a half-open handle.
+                // Bounded, and the one outcome that must never be retried is
+                // handled here: a disconnect the platform never answers means
+                // its record of this light is stale (recovery.rs has the whole
+                // story).
+                match ble::disconnect_outcome(&peripheral).await {
+                    DisconnectOutcome::Done => {}
+                    DisconnectOutcome::Failed(e) => {
+                        debug!(light = %label, error = %format!("{e:#}"), "disconnect returned an error (ignored)")
+                    }
+                    DisconnectOutcome::Hung => {
+                        // Nothing to discover while the platform insists the
+                        // light is connected — scanning would not help, so
+                        // release the request before parking.
+                        drop(searching.take());
+                        if self.confirm_stale(&label, &peripheral).await {
+                            self.stale_link(&label, &peripheral, Stale::DisconnectHung).await;
+                        }
                     }
                 }
             }
@@ -669,8 +835,8 @@ impl LightActor {
     /// is called stale only when the platform POSITIVELY answers "connected" for
     /// the light and then leaves a second disconnect unanswered too. A platform
     /// that cannot answer the question at all is left to the stack watchdog
-    /// (`bridge.rs`). The retry costs one more leaked reply slot in the genuine
-    /// case — two per episode, and the ladder then clears the record.
+    /// (`bridge.rs`). The retry costs ten more seconds in the genuine case
+    /// (and, before 1.11.2, one more of the shared session's reply slots).
     async fn confirm_stale(&self, label: &str, p: &Peripheral) -> bool {
         match ble::connected_state(p).await {
             Err(e) => {
@@ -699,23 +865,31 @@ impl LightActor {
         }
     }
 
-    /// The platform never answered a disconnect for this light: its record is
-    /// stale — still "connected", no link behind it, connect a silent no-op.
-    /// Ask the fleet-wide gate to clear it (adapter power-cycle, then a
-    /// bluetoothd restart, as `[ble] stale_link_recovery` allows), and if that
-    /// does not do it, PARK: no connect, no disconnect, no listing — nothing
-    /// that could hang — just a cheap property read every [`STALE_RECHECK`]
-    /// until the record reads "not connected" (or vanishes, e.g. bluetoothd
-    /// restarted by hand), re-warning every [`STALE_REPORT`] so a light the
-    /// bridge is not driving is never invisible in the log. Returns once the
-    /// record has cleared; the caller's loop then re-discovers and reconnects.
-    async fn stale_link(&self, label: &str, p: &Peripheral) {
-        warn!(
-            light = %label, mode = %self.recovery.mode(),
-            "the platform still reports this light connected but its link is gone and the \
-             disconnect request never completed (stale device record) — starting recovery"
-        );
-        let still_stale = |_| ble::is_connected(p);
+    /// This light's record is stale — still "connected", no link behind it,
+    /// connect a silent no-op: the platform never answered a disconnect for it,
+    /// or the kernel has no working link to it (`cause`). Ask the fleet-wide
+    /// gate to clear it (adapter power-cycle, then a bluetoothd restart, as
+    /// `[ble] stale_link_recovery` allows), and if that does not do it, PARK:
+    /// no connect, no disconnect, no listing — nothing that could hang — just a
+    /// cheap check every [`STALE_RECHECK`] until the record clears (see
+    /// [`LightActor::still_stale`]; or vanishes, e.g. bluetoothd restarted by
+    /// hand), re-warning every [`STALE_REPORT`] so a light the bridge is not
+    /// driving is never invisible in the log. Returns once the record has
+    /// cleared; the caller's loop then re-discovers and reconnects.
+    async fn stale_link(&self, label: &str, p: &Peripheral, cause: Stale) {
+        match cause {
+            Stale::DisconnectHung => warn!(
+                light = %label, mode = %self.recovery.mode(),
+                "the platform still reports this light connected but its link is gone and the \
+                 disconnect request never completed (stale device record) — starting recovery"
+            ),
+            Stale::KernelLinkGone => warn!(
+                light = %label, mode = %self.recovery.mode(),
+                "the platform still reports this light connected but the kernel has no working \
+                 link to it (stale device record) — starting recovery"
+            ),
+        }
+        let still_stale = |_| self.still_stale(p);
         let mut outcome = self.recovery.recover(Problem::StaleRecord, label, still_stale).await;
         let parked_at = Instant::now();
         let mut next_report = STALE_REPORT;
@@ -753,7 +927,7 @@ impl LightActor {
             let may_retry = matches!(outcome, Outcome::RateLimited);
             loop {
                 tokio::time::sleep(STALE_RECHECK).await;
-                if !ble::is_connected(p).await {
+                if !self.still_stale(p).await {
                     info!(light = %label, parked_secs = parked_at.elapsed().as_secs(), "stale device record cleared; reconnecting");
                     return;
                 }
@@ -950,6 +1124,13 @@ impl LightActor {
         if let Some(mac) = query_mac {
             send_status_queries(&mut pacer, p, &chars.write, mac, true).await;
         }
+        // The kernel's view of this link (see `LinkWatch`). Only readings taken
+        // after the session began count: one from before says nothing about it.
+        let session_start = Instant::now();
+        let light_mac = self.mac();
+        let mut link_watch = LinkWatch::default();
+        let mut link_check = interval(LINK_CHECK);
+        link_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -1070,6 +1251,25 @@ impl LightActor {
                             warn!(light = %label, failures = n, probe = probe_kind, rssi = ?rssi,
                                   "connection probe failed");
                             bail!("dead link: {n} consecutive failed probes ({probe_kind})");
+                        }
+                    }
+                }
+                // Does the kernel still have a working link to the light? A
+                // write here is accepted whatever the answer, so nothing else
+                // in the session can tell (2026-12-09).
+                _ = link_check.tick() => {
+                    let reading = self.links.latest(light_mac, Instant::now(), session_start);
+                    if let LinkEdge::Gone { down_for, state } = link_watch.observe(reading, HALF_CLOSED_AFTER) {
+                        // Only on the platform's positive word: one that cannot
+                        // answer is the stack watchdog's business.
+                        match ble::connected_state(p).await {
+                            Ok(true) => return Err(HalfClosed { down_for, state }.into()),
+                            Ok(false) => bail!("peripheral reports disconnected"),
+                            Err(e) => debug!(
+                                light = %label, error = %format!("{e:#}"),
+                                "the kernel has no working link to this light and the platform cannot \
+                                 say whether it is connected; checking again"
+                            ),
                         }
                     }
                 }
@@ -1374,6 +1574,145 @@ mod tests {
         o.not_before = Some(due + LOST_RETRY);
         assert_eq!(o.reset_due(due), None);
         assert_eq!(o.reset_due(due + LOST_RETRY), Some(1));
+    }
+
+    fn down(at: Instant, state: Option<u16>) -> Option<LinkReading> {
+        Some(LinkReading { at, view: LinkView::Down { state } })
+    }
+
+    fn up(at: Instant) -> Option<LinkReading> {
+        Some(LinkReading { at, view: LinkView::Up })
+    }
+
+    #[test]
+    fn the_2026_12_09_half_closed_link_is_reported_at_the_limit_and_not_before() {
+        // The TL97C after the 05:02 stall: kernel state 8 from 05:03:06 on,
+        // BlueZ still "connected", read every 5 s.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = LinkWatch::default();
+        assert_eq!(w.observe(up(at(0)), HALF_CLOSED_AFTER), LinkEdge::Fine);
+        for s in (5..35).step_by(5) {
+            assert_eq!(w.observe(down(at(s), Some(BT_DISCONN)), HALF_CLOSED_AFTER), LinkEdge::Doubtful, "at {s} s");
+        }
+        assert_eq!(
+            w.observe(down(at(35), Some(BT_DISCONN)), HALF_CLOSED_AFTER),
+            LinkEdge::Gone { down_for: HALF_CLOSED_AFTER, state: Some(BT_DISCONN) }
+        );
+    }
+
+    #[test]
+    fn a_healthy_link_never_reads_as_half_closed_however_long_it_runs() {
+        let t0 = Instant::now();
+        let mut w = LinkWatch::default();
+        for s in (0..500_000u64).step_by(5) {
+            assert_eq!(w.observe(up(t0 + Duration::from_secs(s)), HALF_CLOSED_AFTER), LinkEdge::Fine);
+        }
+    }
+
+    #[test]
+    fn a_link_closing_normally_is_not_half_closed() {
+        // A disconnect completes within the supervision timeout (4 s here, at
+        // most 32 s by the standard), and a light dropping its link mid-session
+        // is over before the next read; reconnects come back up.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = LinkWatch::default();
+        for cycle in 0..1_000u64 {
+            let base = cycle * 60;
+            assert_eq!(w.observe(up(at(base)), HALF_CLOSED_AFTER), LinkEdge::Fine);
+            for s in [5, 10, 15, 20, 25] {
+                assert_eq!(w.observe(down(at(base + s), Some(BT_DISCONN)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_reading_seen_twice_counts_once() {
+        // The session checks every 5 s and the list is read every 5 s, so a
+        // check can find the reading it saw last time. Only the readings'
+        // own times count, never the checks'.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = LinkWatch::default();
+        let one = down(at(0), None);
+        for _ in 0..1_000 {
+            assert_eq!(w.observe(one, HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        }
+        // An older reading arriving late changes nothing either.
+        assert_eq!(w.observe(up(at(0)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert_eq!(w.observe(down(at(29), None), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert_eq!(w.observe(down(at(30), None), HALF_CLOSED_AFTER), LinkEdge::Gone { down_for: HALF_CLOSED_AFTER, state: None });
+    }
+
+    #[test]
+    fn a_missing_reading_neither_starts_nor_ends_a_run() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Nothing to read at all (Windows, or the list cannot be read): fine.
+        let mut w = LinkWatch::default();
+        for _ in 0..1_000 {
+            assert_eq!(w.observe(None, HALF_CLOSED_AFTER), LinkEdge::Fine);
+        }
+        // Down, then readings missing for a while, then down again: the run
+        // kept going through the gap.
+        assert_eq!(w.observe(down(at(0), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert_eq!(w.observe(None, HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert!(matches!(w.observe(down(at(40), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Gone { .. }));
+        // Up ends it; the next run starts from its own first reading.
+        let mut w = LinkWatch::default();
+        assert_eq!(w.observe(down(at(0), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert_eq!(w.observe(up(at(20)), HALF_CLOSED_AFTER), LinkEdge::Fine);
+        assert_eq!(w.observe(down(at(25), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert_eq!(w.observe(down(at(54), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Doubtful);
+        assert!(matches!(w.observe(down(at(55), Some(8)), HALF_CLOSED_AFTER), LinkEdge::Gone { .. }));
+    }
+
+    #[test]
+    fn the_half_closed_limit_outlasts_any_legal_disconnect() {
+        // The longest supervision timeout the standard allows is 32 s; one
+        // reading period on top keeps a link that closes at the limit safe.
+        const { assert!(HALF_CLOSED_AFTER.as_secs() >= 30) };
+        const { assert!(LINK_CHECK.as_secs() * 2 <= HALF_CLOSED_AFTER.as_secs()) };
+        assert!(HALF_CLOSED_AFTER < crate::controller::STALL_AFTER);
+    }
+
+    #[test]
+    fn a_record_is_stale_only_without_a_working_kernel_link() {
+        let down = |state| Some(LinkView::Down { state });
+        // The platform says disconnected: cleared, whatever the kernel says.
+        assert!(!record_stale(false, None));
+        assert!(!record_stale(false, down(Some(BT_DISCONN))));
+        assert!(!record_stale(false, Some(LinkView::Up)));
+        // Connected per the platform, and the kernel has no working link.
+        assert!(record_stale(true, down(Some(BT_DISCONN))));
+        assert!(record_stale(true, down(None)));
+        assert!(record_stale(true, down(Some(5))));
+        // Connected per the platform AND in the kernel: the light reconnected
+        // by itself after the power-cycle. Not stale, so no bluetoothd restart.
+        assert!(!record_stale(true, Some(LinkView::Up)));
+        // No kernel reading to go by: the platform's word stands, as before.
+        assert!(record_stale(true, None));
+        // The wait outlasts one read period, so a fresh reading can arrive.
+        assert!(crate::controller::FRESH_READING_WAIT > crate::controller::CHECK_EVERY);
+        assert!(crate::controller::FRESH_READING_WAIT < crate::controller::LINKS_MAX_AGE);
+    }
+
+    #[test]
+    fn a_half_closed_link_says_what_the_kernel_holds() {
+        let stuck = HalfClosed { down_for: Duration::from_secs(35), state: Some(BT_DISCONN) };
+        assert_eq!(
+            stuck.to_string(),
+            "the kernel has its connection stuck closing and has carried nothing to it for 35 s, \
+             while the platform still reports it connected"
+        );
+        let reaped = HalfClosed { down_for: Duration::from_secs(30), state: None };
+        assert!(reaped.to_string().starts_with("the kernel holds no connection to it at all"));
+        let other = HalfClosed { down_for: Duration::from_secs(30), state: Some(5) };
+        assert!(other.to_string().starts_with("the kernel has its connection in state 5"));
+        // Survives the anyhow round trip the session's error takes.
+        let e: anyhow::Error = stuck.into();
+        assert_eq!(e.downcast_ref::<HalfClosed>(), Some(&stuck));
     }
 
     #[test]

@@ -654,6 +654,13 @@ async fn start(
     let heard = Arc::new(controller::Heard::new(
         cfg.lights.iter().map(|l| crate::config::parse_mac(&l.mac).expect("validated mac")),
     ));
+    // The kernel's connection list, read by the same task, for the light
+    // actors' half-closed-link check (`light::LinkWatch`); empty off Linux.
+    let links = Arc::new(controller::KernelLinks::default());
+    // One label per light, disambiguated where two share a name (see
+    // `light_labels`). Computed ONCE so the sink, the actor and the controller
+    // checks provably log under the same name.
+    let labels = light_labels(&cfg.lights);
     if cfg!(target_os = "linux") {
         match controller::hci_index(&adapter_id) {
             Some(index) => {
@@ -662,8 +669,15 @@ async fn start(
                 let recovery = recovery.clone();
                 let health = controller_health.clone();
                 let heard = heard.clone();
+                let links = links.clone();
+                let lights: Vec<([u8; 6], String)> = cfg
+                    .lights
+                    .iter()
+                    .zip(&labels)
+                    .map(|(l, label)| (crate::config::parse_mac(&l.mac).expect("validated mac"), label.clone()))
+                    .collect();
                 background.spawn(async move {
-                    controller::watch(adapter_id, index, scan, recovery, health, heard).await;
+                    controller::watch(adapter_id, index, scan, recovery, health, heard, links, lights).await;
                     BackgroundExit { task: CONTROLLER_TASK, reason: None }
                 });
             }
@@ -711,10 +725,6 @@ async fn start(
     // loops forever, so ANY join is a failure.
     let mut actors: JoinSet<String> = JoinSet::new();
     let mut states = Vec::with_capacity(cfg.lights.len());
-    // One label per light, disambiguated where two share a name (see
-    // `light_labels`). Computed ONCE so the sink and the actor provably log
-    // under the same name.
-    let labels = light_labels(&cfg.lights);
     for (i, light) in cfg.lights.iter().enumerate() {
         let profile = Profile::parse(&light.profile).expect("validated profile");
         // Log the resolved personality per light at startup so the run log alone
@@ -786,6 +796,7 @@ async fn start(
             hold_baseline,
             outages.clone(),
             heard.clone(),
+            links.clone(),
         );
         actors.spawn(async move {
             actor.run().await;

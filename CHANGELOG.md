@@ -5,6 +5,15 @@ Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic
 Versioning](https://semver.org/). Each section here is also that release's
 notes on GitHub.
 
+## [1.11.2] - 2026-12-09
+
+### Fixed
+
+- A light that a short Bluetooth hiccup left half-disconnected is noticed and reset, instead of ignoring commands for hours.
+- A light that can't reconnect because Linux never finished closing its old connection gets a reset after 2 minutes instead of 20.
+- A light that keeps failing to connect no longer makes the bridge restart its Bluetooth session every few hours.
+- Restarting the Bluetooth session no longer leaves the old one open.
+
 ## [1.11.1] - 2026-12-02
 
 ### Fixed

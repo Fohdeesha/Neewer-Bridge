@@ -34,10 +34,13 @@
 //!
 //! The actor now detects the hang ([`crate::ble::disconnect_outcome`]) after
 //! [`crate::ble::DISCONNECT_TIMEOUT`] instead of the library's 30 s, never
-//! issues a second disconnect to a record it knows to be stale (one leaked
-//! slot per episode, not one per cycle), and asks this module to clear the
-//! record. Nothing that goes through the device object can clear it, so the
-//! ladder works on the adapter and the daemon instead:
+//! issues a second disconnect to a record it knows to be stale, and asks this
+//! module to clear the record. (Since 1.11.2 the disconnect goes out on a D-Bus
+//! connection of its own, so an unanswered one costs the shared session no
+//! slot at all.) The actor also asks when the kernel proves a record stale: no
+//! working link to a light the platform calls connected (see `light.rs`).
+//! Nothing that goes through the device object can clear it, so the ladder
+//! works on the adapter and the daemon instead:
 //!
 //! 1. **Power-cycle the adapter** (`Adapter1.Powered` off → on). bluetoothd
 //!    walks its connection list on power-off and marks those devices
@@ -67,6 +70,11 @@
 //! every link gone no light can ever reconnect; and [`Problem::DiscoveryStuck`]:
 //! the kernel's discovery has stuck and no command reaches the controller, so
 //! no missing light can come back. See `controller.rs`.
+//!
+//! [`Problem::KernelStuck`]: the kernel holds a configured light's connection
+//! stuck closing (Linux 6.1 never gives up on a disconnect the controller
+//! never completed), so every reconnect to that light hangs. See
+//! `controller.rs`.
 //!
 //! Last, [`Problem::LightUnreachable`]: one light that was connected has not
 //! come back for a long time, for no reason any check above can name. That
@@ -138,6 +146,9 @@ pub enum Problem {
     /// A light that was connected has not come back for a long time
     /// (`light.rs`).
     LightUnreachable,
+    /// The kernel holds a light's connection stuck closing, so no reconnect to
+    /// it can complete (`controller.rs`).
+    KernelStuck,
 }
 
 impl Problem {
@@ -150,7 +161,7 @@ impl Problem {
     /// back (2026-09-12).
     fn settle_limit(self) -> Duration {
         match self {
-            Problem::StaleRecord | Problem::ScanBlocked | Problem::LightUnreachable => SETTLE,
+            Problem::StaleRecord | Problem::ScanBlocked | Problem::LightUnreachable | Problem::KernelStuck => SETTLE,
             Problem::ControllerStalled | Problem::ControllerDeaf | Problem::DiscoveryStuck => {
                 STALL_SETTLE_LIMIT
             }
@@ -349,6 +360,9 @@ impl StaleLinkRecovery {
                     warn!(step = %step, "Bluetooth discovery still reaches no controller and no missing light has come back after this step")
                 }
                 Problem::LightUnreachable => warn!(light = %subject, step = %step, "the light is still unreachable after this step"),
+                Problem::KernelStuck => {
+                    warn!(step = %step, "the kernel still holds a light's connection stuck closing after this step")
+                }
             }
         }
         Outcome::StillStale
@@ -407,6 +421,7 @@ impl StaleLinkRecovery {
             Problem::LightUnreachable => {
                 warn!(light = %subject, step = %step, error = %error, "unreachable light recovery step failed")
             }
+            Problem::KernelStuck => warn!(step = %step, error = %error, "stuck connection recovery step failed"),
         }
     }
 
@@ -462,6 +477,14 @@ impl StaleLinkRecovery {
             (Problem::LightUnreachable, Step::RestartDaemon) => warn!(
                 light = %subject,
                 "unreachable light recovery: restarting bluetoothd (systemd bluetooth.service)"
+            ),
+            (Problem::KernelStuck, Step::CycleAdapter) => warn!(
+                adapter = %self.adapter_id,
+                "stuck connection recovery: power-cycling the Bluetooth adapter \
+                 (every light will drop and reconnect)"
+            ),
+            (Problem::KernelStuck, Step::RestartDaemon) => warn!(
+                "stuck connection recovery: restarting bluetoothd (systemd bluetooth.service)"
             ),
         }
     }

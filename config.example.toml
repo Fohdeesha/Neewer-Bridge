@@ -88,6 +88,12 @@ scan_pause_secs  = 15    # idle gap between bursts (s) so a powered-off/flaky li
 #   adapter = power-cycles the adapter only
 #   off     = parks the light and logs; you clear it (systemctl restart bluetooth)
 # Either step briefly drops every light; they reconnect on their own.
+# A record also counts as stale when Linux has had no working link to a light for
+# 30 s while BlueZ still reports it connected (Linux only; left behind by a brief
+# controller stall), and gets the same treatment. And if Linux has been stuck
+# closing the old connection to a light that is advertising again for 2 minutes
+# (no reconnect to it can finish until then), the same steps run; if that keeps
+# coming back, the next one waits longer each time (5, 10, 20... up to 60 minutes).
 # The same setting covers one more case: if a discovery scan cannot be started at
 # all for 2 minutes while a light is waiting to be found (a wedged controller, or
 # an adapter that refuses to power on), the same steps run once for that episode;

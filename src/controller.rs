@@ -64,11 +64,29 @@
 //! it is what cleared the incident by hand. Whether a step worked is judged by
 //! scans accepted after it putting commands on the wire again.
 //!
+//! # A link the kernel has given up on (2026-12-09)
+//!
+//! A stall shorter than [`STALL_AFTER`] slips past the rule above, and on
+//! 2026-12-09 one did real harm. The controller stopped for about 52 s; the
+//! kernel gave up on the three connected lights (`link tx timeout`, `killing
+//! stalled connection`) and asked to drop them, and those disconnects timed out
+//! too. Linux 6.1 never cleans up after that: two of the connections sat at
+//! `BT_DISCONN` for good, while BlueZ, never told, kept both lights `Connected:
+//! yes`. The controller recovered, traffic moved again, and every check read
+//! healthy; one of the two lights ignored the guest-bedroom button for hours.
+//!
+//! So [`watch`] also reads the kernel's connection list (what `hcitool con`
+//! prints; reading it asks nothing of the controller) into [`KernelLinks`], and
+//! each light's session compares it with what the platform says
+//! (`light.rs`). A light the platform calls connected while the kernel has had
+//! no working link to it for a while has a stale platform record, proven
+//! rather than guessed, and goes to the same gate.
+//!
 //! Linux only. On Windows the GATT-read probe works, and there is no such
 //! counter to read.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::time::{interval, MissedTickBehavior};
@@ -84,8 +102,9 @@ use crate::scan::ScanCoordinator;
 /// and had as long again to work, so a slow or dying link cannot reach this on
 /// a controller that is still working.
 pub const STALL_AFTER: Duration = Duration::from_secs(90);
-/// How often the counters are read. Reading them does not touch the controller.
-const CHECK_EVERY: Duration = Duration::from_secs(5);
+/// How often the counters (and the connection list) are read. Reading them
+/// does not touch the controller.
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// While stalled, how soon to try again after the ladder ran out or is turned
 /// off. Retrying costs nothing the stall has not already cost, since no light
 /// is being reached, and a transport fault can clear long after the first try.
@@ -522,14 +541,285 @@ impl Heard {
     }
 }
 
+/// One connection the kernel holds, from its connection list (`hcitool con`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelConn {
+    /// The remote address, most significant byte first, as in the config.
+    pub addr: [u8; 6],
+    pub handle: u16,
+    /// The kernel's state for it (`include/net/bluetooth/bluetooth.h`):
+    /// 1 connected, 5 and 6 connecting, 7 being set up, 8 disconnecting, 9 closed.
+    pub state: u16,
+}
+
+/// `BT_CONNECTED` and `BT_CONFIG`: the states of a link that carries data.
+/// Every other one (connecting, disconnecting, closed) carries none.
+const LINK_UP_STATES: [u16; 2] = [1, 7];
+/// `BT_DISCONN`.
+pub const BT_DISCONN: u16 = 8;
+
+/// What the kernel says about one light's link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkView {
+    /// A connection to it that carries data.
+    Up,
+    /// No connection to it carries data: `state` is the first one's, or `None`
+    /// when the kernel holds no connection to it at all.
+    Down { state: Option<u16> },
+}
+
+/// The kernel's view of the link to `mac` (config byte order). Pure.
+pub fn link_view(conns: &[KernelConn], mac: [u8; 6]) -> LinkView {
+    let mut first = None;
+    for c in conns.iter().filter(|c| c.addr == mac) {
+        if LINK_UP_STATES.contains(&c.state) {
+            return LinkView::Up;
+        }
+        first.get_or_insert(c.state);
+    }
+    LinkView::Down { state: first }
+}
+
+/// One reading of a light's link: what the kernel said, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkReading {
+    pub at: Instant,
+    pub view: LinkView,
+}
+
+/// A connection-list reading older than this says nothing: two reads in a row
+/// have gone missing.
+pub const LINKS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// Whether the kernel holds a connection to `mac` stuck closing: one at
+/// `BT_DISCONN`, and none that works. Pure.
+pub fn stuck_closing(conns: &[KernelConn], mac: [u8; 6]) -> bool {
+    conns.iter().any(|c| c.addr == mac && c.state == BT_DISCONN) && link_view(conns, mac) != LinkView::Up
+}
+
+/// How long the kernel may hold a configured light's connection stuck closing
+/// before the adapter is reset for it. A connection closes within the link's
+/// supervision timeout (32 s at the very most, 4 s for these lights). Linux
+/// 6.1 never gives up on one whose Disconnection Complete never came, and
+/// while it holds it, every new connect to that light attaches to the dying
+/// connection and never completes: seen on .28 on 2026-12-09 after a stall,
+/// every `Connect` unanswered until a power-cycle. On 2026-12-09 the same
+/// state also sat behind the TL21C's unanswered connects.
+pub const STUCK_CLOSING_AFTER: Duration = Duration::from_secs(120);
+/// While a stuck connection survives every permitted step, how soon to try
+/// again.
+const STUCK_RETRY_AFTER: Duration = Duration::from_secs(600);
+/// How long a recovery check waits for a connection-list reading taken after
+/// it began: one read period, and some.
+pub(crate) const FRESH_READING_WAIT: Duration = Duration::from_secs(8);
+
+/// Which configured lights' connections the kernel has held stuck closing,
+/// and since when, by the readings' own time. Pure: only a reading newer than
+/// the last one moves it.
+#[derive(Debug, Default)]
+pub struct StuckClosing {
+    since: std::collections::HashMap<[u8; 6], Instant>,
+    last_at: Option<Instant>,
+}
+
+impl StuckClosing {
+    pub fn observe(&mut self, at: Instant, conns: &[KernelConn], watched: &[[u8; 6]]) {
+        if self.last_at.is_some_and(|t| at <= t) {
+            return;
+        }
+        self.last_at = Some(at);
+        for &mac in watched {
+            if stuck_closing(conns, mac) {
+                self.since.entry(mac).or_insert(at);
+            } else {
+                self.since.remove(&mac);
+            }
+        }
+    }
+
+    /// The lights stuck for at least `limit` as of the last reading, with
+    /// since when, in address order.
+    pub fn stuck(&self, limit: Duration) -> Vec<([u8; 6], Instant)> {
+        let Some(at) = self.last_at else { return Vec::new() };
+        let mut found: Vec<_> = self
+            .since
+            .iter()
+            .filter(|(_, &since)| at.saturating_duration_since(since) >= limit)
+            .map(|(&mac, &since)| (mac, since))
+            .collect();
+        found.sort();
+        found
+    }
+
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The kernel's connection list as [`watch`] last read it, shared with the
+/// light actors. Empty off Linux, and while it cannot be read.
+#[derive(Debug, Default)]
+pub struct KernelLinks {
+    reading: Mutex<Option<(Instant, Vec<KernelConn>)>>,
+}
+
+impl KernelLinks {
+    pub fn store(&self, at: Instant, conns: Vec<KernelConn>) {
+        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some((at, conns));
+    }
+
+    pub fn forget(&self) {
+        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// When the list was last read; `None` while nothing is reading it (off
+    /// Linux, or it cannot be read).
+    pub fn read_at(&self) -> Option<Instant> {
+        self.reading.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(at, _)| *at)
+    }
+
+    /// The whole latest reading, if it is at most [`LINKS_MAX_AGE`] old.
+    pub fn list(&self, now: Instant) -> Option<(Instant, Vec<KernelConn>)> {
+        let held = self.reading.lock().unwrap_or_else(|p| p.into_inner());
+        let (at, conns) = held.as_ref()?;
+        (now.saturating_duration_since(*at) <= LINKS_MAX_AGE).then(|| (*at, conns.clone()))
+    }
+
+    /// A reading taken at or after `asked`, waiting up to
+    /// [`FRESH_READING_WAIT`] for one.
+    pub async fn fresh_list(&self, asked: Instant) -> Option<Vec<KernelConn>> {
+        loop {
+            let now = Instant::now();
+            if let Some((at, conns)) = self.list(now) {
+                if at >= asked {
+                    return Some(conns);
+                }
+            }
+            if now.saturating_duration_since(asked) >= FRESH_READING_WAIT || self.read_at().is_none() {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// The latest reading of the link to `mac`, if there is one taken at or
+    /// after `since` and at most [`LINKS_MAX_AGE`] before `now`.
+    pub fn latest(&self, mac: [u8; 6], now: Instant, since: Instant) -> Option<LinkReading> {
+        let held = self.reading.lock().unwrap_or_else(|p| p.into_inner());
+        reading_of(held.as_ref(), mac, now, since, LINKS_MAX_AGE)
+    }
+}
+
+/// [`KernelLinks::latest`], pure.
+fn reading_of(
+    held: Option<&(Instant, Vec<KernelConn>)>,
+    mac: [u8; 6],
+    now: Instant,
+    since: Instant,
+    max_age: Duration,
+) -> Option<LinkReading> {
+    let (at, conns) = held?;
+    if *at < since || now.saturating_duration_since(*at) > max_age {
+        return None;
+    }
+    Some(LinkReading { at: *at, view: link_view(conns, mac) })
+}
+
+/// How long a connection-list read may keep the controller check waiting. The
+/// kernel takes the device lock for it, so unlike the counters it could wait;
+/// a read still running is picked up on a later tick.
+const CONN_READ_WAIT: Duration = Duration::from_secs(2);
+
+/// Reads the kernel's connection list off the async runtime, one read at a time.
+struct ConnReader {
+    index: u16,
+    pending: Option<tokio::task::JoinHandle<std::io::Result<Option<Vec<KernelConn>>>>>,
+}
+
+impl ConnReader {
+    fn new(index: u16) -> Self {
+        Self { index, pending: None }
+    }
+
+    /// The finished read, or `None` while it is still running.
+    async fn read(&mut self) -> Option<std::io::Result<Option<Vec<KernelConn>>>> {
+        let index = self.index;
+        let handle = self
+            .pending
+            .get_or_insert_with(|| tokio::task::spawn_blocking(move || platform::connections(index)));
+        let joined = tokio::time::timeout(CONN_READ_WAIT, handle).await.ok()?;
+        self.pending = None;
+        Some(joined.unwrap_or_else(|e| Err(std::io::Error::other(e))))
+    }
+}
+
+/// Reads the kernel's connection list into [`KernelLinks`] every
+/// [`CHECK_EVERY`], in a task of its own, which ends when this is dropped. Its
+/// own task so that nothing else can hold it up: the controller checks' own
+/// recovery can take minutes, and that is exactly when the light actors judge
+/// their links by it.
+pub struct LinkReader {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LinkReader {
+    pub fn spawn(adapter: String, index: u16, links: Arc<KernelLinks>) -> Self {
+        Self { task: tokio::spawn(read_links(adapter, index, links)) }
+    }
+}
+
+impl Drop for LinkReader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_links(adapter: String, index: u16, links: Arc<KernelLinks>) {
+    let mut tick = interval(CHECK_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reader = ConnReader::new(index);
+    let mut unreadable = false;
+    loop {
+        tick.tick().await;
+        match reader.read().await {
+            Some(Ok(Some(conns))) => {
+                if unreadable {
+                    unreadable = false;
+                    info!(adapter = %adapter, "the kernel's connection list can be read again; lights whose link it has dropped are noticed again");
+                }
+                links.store(Instant::now(), conns);
+            }
+            // The adapter has gone; the presence check deals with that.
+            Some(Ok(None)) => links.forget(),
+            Some(Err(e)) => {
+                links.forget();
+                if !unreadable {
+                    unreadable = true;
+                    warn!(
+                        adapter = %adapter, error = %e,
+                        "cannot read the kernel's connection list — a light whose link the kernel \
+                         has dropped while the platform still reports it connected will not be \
+                         noticed until this clears"
+                    );
+                }
+            }
+            // Still reading; the last reading ages out by itself.
+            None => debug!(adapter = %adapter, "the kernel's connection list is taking a while to read"),
+        }
+    }
+}
+
 /// The kernel's device index for a BlueZ adapter id such as `hci0`.
 pub fn hci_index(adapter_id: &str) -> Option<u16> {
     adapter_id.strip_prefix("hci")?.parse().ok()
 }
 
 /// Watch adapter `index` for the life of the bridge run, and hand a stalled or
-/// deaf controller, or a stuck discovery, to the recovery gate. `health`
-/// mirrors the verdicts for the service status line.
+/// deaf controller, a stuck discovery, or a light's connection stuck closing,
+/// to the recovery gate. `health` mirrors the verdicts for the service status
+/// line; `links` gets the kernel's connection list for the light actors;
+/// `lights` are the configured lights (MAC, label).
+#[allow(clippy::too_many_arguments)] // one plumbing entry point, one call site
 pub async fn watch(
     adapter: String,
     index: u16,
@@ -537,7 +827,18 @@ pub async fn watch(
     recovery: Arc<StaleLinkRecovery>,
     health: Arc<Health>,
     heard: Arc<Heard>,
+    links: Arc<KernelLinks>,
+    lights: Vec<([u8; 6], String)>,
 ) {
+    // Reads the kernel's connection list from here on; stops when this future
+    // is dropped (the bridge run ends).
+    let _links = LinkReader::spawn(adapter.clone(), index, links.clone());
+    let watched: Vec<[u8; 6]> = lights.iter().map(|(mac, _)| *mac).collect();
+    let mut stuck = StuckClosing::default();
+    let mut stuck_reported = false;
+    let mut next_stuck_attempt = Instant::now();
+    let mut stuck_cleared_at: Option<Instant> = None;
+    let mut stuck_returns: u32 = 0;
     let mut tick = interval(CHECK_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut tracker = StallTracker::default();
@@ -553,7 +854,7 @@ pub async fn watch(
     let mut unreadable = false;
     // Counts the controller's advertising reports from here on; stops when this
     // future is dropped (the bridge run ends).
-    let reports = platform::AdvReports::listen(adapter.clone(), index, heard);
+    let reports = platform::AdvReports::listen(adapter.clone(), index, heard.clone());
     loop {
         tick.tick().await;
         let counters = match platform::counters(index) {
@@ -812,6 +1113,100 @@ pub async fn watch(
                 }
             }
         }
+
+        // A light's connection the kernel is stuck closing: no reconnect to
+        // that light can complete until the adapter is reset. Only for a light
+        // heard advertising since (it is there to come back; a light switched
+        // off never costs the others a reset).
+        let now = Instant::now();
+        if let Some((at, conns)) = links.list(now) {
+            stuck.observe(at, &conns, &watched);
+        }
+        let stuck_now: Vec<([u8; 6], Instant)> = stuck
+            .stuck(STUCK_CLOSING_AFTER)
+            .into_iter()
+            .filter(|(mac, since)| heard.last(*mac).is_some_and(|h| h >= *since))
+            .collect();
+        if stuck_now.is_empty() {
+            stuck_reported = false;
+        } else {
+            if !stuck_reported {
+                stuck_reported = true;
+                let names: Vec<&str> = stuck_now
+                    .iter()
+                    .filter_map(|(mac, _)| lights.iter().find(|(m, _)| m == mac).map(|(_, l)| l.as_str()))
+                    .collect();
+                let stuck_secs = stuck_now.iter().map(|(_, s)| now.saturating_duration_since(*s).as_secs()).max();
+                error!(
+                    adapter = %adapter, lights = ?names, stuck_secs,
+                    "the kernel has been stuck closing the connection to a light that is advertising \
+                     again: no reconnect to it can complete until the adapter is reset"
+                );
+                // Back soon after the last reset: hold the next one off longer.
+                match stuck_cleared_at {
+                    Some(at) if now.saturating_duration_since(at) < DISCOVERY_REFLAP_WINDOW => {
+                        stuck_returns = stuck_returns.saturating_add(1);
+                        let hold = reflap_hold(stuck_returns);
+                        next_stuck_attempt = next_stuck_attempt.max(at + hold);
+                        warn!(
+                            adapter = %adapter, times = stuck_returns, hold_secs = hold.as_secs(),
+                            "a connection got stuck closing again soon after the last reset; waiting longer before the next one"
+                        );
+                    }
+                    _ => stuck_returns = 0,
+                }
+            }
+            if now >= next_stuck_attempt {
+                // Still bad = a reading taken after the check began still
+                // holds a configured light's connection stuck closing. A
+                // reading that cannot be had proves nothing either way, and a
+                // reset needs proof.
+                let (l, w) = (&links, &watched);
+                let outcome = recovery
+                    .recover(Problem::KernelStuck, "controller", move |_| async move {
+                        match l.fresh_list(Instant::now()).await {
+                            Some(conns) => w.iter().any(|&mac| stuck_closing(&conns, mac)),
+                            None => false,
+                        }
+                    })
+                    .await;
+                let now = Instant::now();
+                match outcome {
+                    Outcome::AlreadyClear | Outcome::Cleared(_) => {
+                        match outcome {
+                            Outcome::Cleared(step) => {
+                                info!(adapter = %adapter, step = %step, "the kernel no longer holds any light's connection stuck closing")
+                            }
+                            _ => info!(adapter = %adapter, "the stuck connection cleared before recovery ran"),
+                        }
+                        stuck.forget();
+                        stuck_reported = false;
+                        stuck_cleared_at = Some(now);
+                    }
+                    Outcome::StillStale => {
+                        next_stuck_attempt = now + STUCK_RETRY_AFTER;
+                        error!(
+                            adapter = %adapter, retry_secs = STUCK_RETRY_AFTER.as_secs(),
+                            "the kernel still holds a light's connection stuck closing after every \
+                             permitted recovery step — check `dmesg`; replugging the adapter may be the only fix"
+                        );
+                    }
+                    Outcome::RateLimited => {
+                        next_stuck_attempt = now + RATE_LIMITED_RETRY;
+                        debug!(adapter = %adapter, "stuck connection recovery is rate-limited; will ask again");
+                    }
+                    Outcome::Disabled => {
+                        next_stuck_attempt = now + STUCK_RETRY_AFTER;
+                        warn!(
+                            adapter = %adapter,
+                            "the kernel holds a light's connection stuck closing, and stale_link_recovery = \
+                             \"off\" — not touching the adapter; that light cannot reconnect until it is \
+                             reset by hand (`btmgmt power off`, `btmgmt power on`)"
+                        );
+                    }
+                }
+            }
+        }
         health.stalled.store(tracker.stalled() || deaf.deaf(), Ordering::Relaxed);
         health.discovery_stuck.store(discovery.stuck(), Ordering::Relaxed);
     }
@@ -905,6 +1300,70 @@ mod platform {
             cmd_tx: info.stat.cmd_tx,
             inquiry: info.flags & (1 << HCI_INQUIRY) != 0,
         }))
+    }
+
+    /// `_IOR('H', 212, int)`, from `include/net/bluetooth/hci_sock.h`.
+    pub(super) const HCIGETCONNLIST: libc::c_ulong = 0x8004_48D4;
+    /// How many connections one read asks for. The kernel takes up to two
+    /// pages' worth; a bridge has a handful.
+    pub(super) const MAX_CONNS: usize = 32;
+
+    /// `struct hci_conn_info` in `include/net/bluetooth/hci_sock.h`.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(super) struct ConnInfo {
+        pub handle: u16,
+        /// Least significant byte first, as the controller sends it.
+        pub bdaddr: [u8; 6],
+        pub link_type: u8,
+        pub out: u8,
+        pub state: u16,
+        pub link_mode: u32,
+    }
+
+    /// `struct hci_conn_list_req`, with room for [`MAX_CONNS`] entries.
+    #[repr(C)]
+    pub(super) struct ConnListReq {
+        pub dev_id: u16,
+        pub conn_num: u16,
+        pub conn_info: [ConnInfo; MAX_CONNS],
+    }
+
+    /// One entry in the form the rest of the bridge uses. Pure.
+    pub(super) fn kernel_conn(c: &ConnInfo) -> super::KernelConn {
+        let mut addr = c.bdaddr;
+        addr.reverse();
+        super::KernelConn { addr, handle: c.handle, state: c.state }
+    }
+
+    /// Adapter `index`'s connection list, as `hcitool con` prints it. `Ok(None)`
+    /// = no such adapter. Answered from the kernel's memory without talking to
+    /// the controller, and needs no privilege.
+    pub fn connections(index: u16) -> io::Result<Option<Vec<super::KernelConn>>> {
+        // SAFETY: plain socket(2) with constant arguments; the result is checked.
+        let fd = unsafe {
+            libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI)
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just created, checked, and is owned by nothing else.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut req = ConnListReq {
+            dev_id: index,
+            conn_num: MAX_CONNS as u16,
+            conn_info: [ConnInfo::default(); MAX_CONNS],
+        };
+        // SAFETY: `req` is a live, exclusively borrowed `struct hci_conn_list_req`
+        // with room for `conn_num` entries (its layout is pinned by a test),
+        // which is what HCIGETCONNLIST reads and fills.
+        let rc = unsafe { libc::ioctl(sock.as_raw_fd(), HCIGETCONNLIST, &mut req as *mut ConnListReq) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENODEV) { Ok(None) } else { Err(e) };
+        }
+        let n = usize::from(req.conn_num).min(MAX_CONNS);
+        Ok(Some(req.conn_info[..n].iter().map(kernel_conn).collect()))
     }
 
     /// `SOL_HCI` and `HCI_FILTER`, from `include/net/bluetooth/hci_sock.h`.
@@ -1148,6 +1607,10 @@ mod platform {
         Err(io::Error::new(io::ErrorKind::Unsupported, "HCI counters exist only on Linux"))
     }
 
+    pub fn connections(_index: u16) -> io::Result<Option<Vec<super::KernelConn>>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the kernel connection list exists only on Linux"))
+    }
+
     /// There is no raw HCI socket to read: never listening, so never deaf.
     pub struct AdvReports;
 
@@ -1386,6 +1849,198 @@ mod tests {
         assert_eq!(offset_of!(DevStats, acl_tx), 16);
         assert_eq!(offset_of!(DevStats, acl_rx), 20);
         assert_eq!(platform::HCI_INQUIRY, 7);
+    }
+
+    /// Same reasoning as the device-info layout: a drifted layout would read
+    /// some other field as a connection's state, silently.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hci_conn_list_has_the_kernels_layout() {
+        use platform::{ConnInfo, ConnListReq, MAX_CONNS};
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<ConnInfo>(), 16);
+        assert_eq!(offset_of!(ConnInfo, handle), 0);
+        assert_eq!(offset_of!(ConnInfo, bdaddr), 2);
+        assert_eq!(offset_of!(ConnInfo, link_type), 8);
+        assert_eq!(offset_of!(ConnInfo, out), 9);
+        assert_eq!(offset_of!(ConnInfo, state), 10);
+        assert_eq!(offset_of!(ConnInfo, link_mode), 12);
+        assert_eq!(offset_of!(ConnListReq, conn_num), 2);
+        assert_eq!(offset_of!(ConnListReq, conn_info), 4);
+        assert_eq!(size_of::<ConnListReq>(), 4 + 16 * MAX_CONNS);
+        // _IOR('H', 212, int): the next ioctl after HCIGETDEVINFO (211).
+        assert_eq!(platform::HCIGETCONNLIST, 0x8004_48D4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_entry_comes_out_in_config_byte_order() {
+        // `hcitool con` on .28, 2026-12-09: `< LE F2:43:CF:E2:23:D2 handle 19 state 8`.
+        let info = platform::ConnInfo {
+            handle: 19,
+            bdaddr: [0xD2, 0x23, 0xE2, 0xCF, 0x43, 0xF2],
+            link_type: 0x80,
+            out: 1,
+            state: 8,
+            link_mode: 0,
+        };
+        assert_eq!(
+            platform::kernel_conn(&info),
+            KernelConn { addr: [0xF2, 0x43, 0xCF, 0xE2, 0x23, 0xD2], handle: 19, state: BT_DISCONN }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_absent_adapter_has_no_connection_list() {
+        match platform::connections(u16::MAX) {
+            Ok(found) => assert_eq!(found, None),
+            Err(e) => assert!(e.raw_os_error().is_some(), "{e}"),
+        }
+    }
+
+    const TL97C: [u8; 6] = [0xF2, 0x43, 0xCF, 0xE2, 0x23, 0xD2];
+    const TL120C: [u8; 6] = [0xD6, 0x50, 0xF2, 0xF6, 0xBB, 0x1B];
+
+    fn conn(addr: [u8; 6], state: u16) -> KernelConn {
+        KernelConn { addr, handle: 1, state }
+    }
+
+    #[test]
+    fn only_a_connected_or_setting_up_link_counts_as_up() {
+        assert_eq!(link_view(&[conn(TL97C, 1)], TL97C), LinkView::Up);
+        assert_eq!(link_view(&[conn(TL97C, 7)], TL97C), LinkView::Up);
+        for state in [2, 3, 4, 5, 6, 8, 9] {
+            assert_eq!(link_view(&[conn(TL97C, state)], TL97C), LinkView::Down { state: Some(state) }, "state {state}");
+        }
+        // No connection at all: the 2026-09-12 case, reaped by the kernel.
+        assert_eq!(link_view(&[], TL97C), LinkView::Down { state: None });
+        // Somebody else's link says nothing about this light.
+        assert_eq!(link_view(&[conn(TL120C, 1)], TL97C), LinkView::Down { state: None });
+        // An old connection stuck closing next to a new one that works: up.
+        assert_eq!(link_view(&[conn(TL97C, 8), conn(TL97C, 1)], TL97C), LinkView::Up);
+        assert_eq!(link_view(&[conn(TL97C, 1), conn(TL97C, 8)], TL97C), LinkView::Up);
+    }
+
+    #[test]
+    fn the_2026_12_09_connection_list_reads_as_two_lights_down() {
+        // `hcitool con` on .28 at 13:00, eight hours after the stall.
+        let list = [
+            conn([0xFA, 0xF8, 0xA9, 0xB9, 0x41, 0x1C], 1),
+            conn([0xCB, 0x33, 0x5A, 0xEE, 0x5A, 0x7C], 1),
+            conn(TL97C, 8),
+            conn(TL120C, 8),
+        ];
+        assert_eq!(link_view(&list, TL97C), LinkView::Down { state: Some(BT_DISCONN) });
+        assert_eq!(link_view(&list, TL120C), LinkView::Down { state: Some(BT_DISCONN) });
+        assert_eq!(link_view(&list, [0xCB, 0x33, 0x5A, 0xEE, 0x5A, 0x7C]), LinkView::Up);
+    }
+
+    #[test]
+    fn an_old_or_missing_connection_list_says_nothing() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let max = LINKS_MAX_AGE;
+        let held = (at(100), vec![conn(TL97C, 8)]);
+        let read = |now, since| reading_of(Some(&held), TL97C, now, since, max);
+        assert_eq!(read(at(100), at(0)), Some(LinkReading { at: at(100), view: LinkView::Down { state: Some(8) } }));
+        assert!(read(at(100) + max, at(0)).is_some(), "at the limit");
+        assert_eq!(read(at(101) + max, at(0)), None, "too old");
+        // Taken before the session started: it describes an earlier link.
+        assert_eq!(read(at(100), at(101)), None);
+        assert!(read(at(100), at(100)).is_some());
+        // Nothing read yet, or the list could not be read.
+        assert_eq!(reading_of(None, TL97C, at(100), at(0), max), None);
+        // A clock running backwards: saturates, never panics.
+        assert!(read(at(50), at(0)).is_some());
+        let links = KernelLinks::default();
+        assert_eq!(links.latest(TL97C, at(1), at(0)), None);
+        links.store(at(1), vec![conn(TL97C, 1)]);
+        assert_eq!(links.latest(TL97C, at(1), at(0)).map(|r| r.view), Some(LinkView::Up));
+        links.forget();
+        assert_eq!(links.latest(TL97C, at(1), at(0)), None);
+    }
+
+    #[test]
+    fn only_a_connection_at_bt_disconn_with_nothing_working_is_stuck_closing() {
+        assert!(stuck_closing(&[conn(TL97C, BT_DISCONN)], TL97C));
+        // A working connection next to it: the light is reachable.
+        assert!(!stuck_closing(&[conn(TL97C, BT_DISCONN), conn(TL97C, 1)], TL97C));
+        for state in [1, 2, 5, 6, 7, 9] {
+            assert!(!stuck_closing(&[conn(TL97C, state)], TL97C), "state {state}");
+        }
+        assert!(!stuck_closing(&[], TL97C));
+        assert!(!stuck_closing(&[conn(TL120C, BT_DISCONN)], TL97C), "somebody else's");
+    }
+
+    #[test]
+    fn the_2026_12_09_stuck_connections_are_reported_at_the_limit_and_not_before() {
+        // The proxy run: after the stall every light's connection sat at
+        // state 8, BlueZ said disconnected, and no reconnect could complete.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let watched = [TL97C, TL120C];
+        let mut s = StuckClosing::default();
+        for t in (0..120).step_by(5) {
+            s.observe(at(t), &[conn(TL97C, BT_DISCONN), conn(TL120C, BT_DISCONN)], &watched);
+            assert!(s.stuck(STUCK_CLOSING_AFTER).is_empty(), "at {t} s");
+        }
+        s.observe(at(120), &[conn(TL97C, BT_DISCONN), conn(TL120C, BT_DISCONN)], &watched);
+        let mut want = vec![(TL97C, at(0)), (TL120C, at(0))];
+        want.sort();
+        assert_eq!(s.stuck(STUCK_CLOSING_AFTER), want);
+    }
+
+    #[test]
+    fn a_connection_closing_normally_is_never_stuck() {
+        // Closed within the supervision timeout, again and again for ever.
+        let t0 = Instant::now();
+        let mut s = StuckClosing::default();
+        for cycle in 0..2_000u64 {
+            let base = t0 + Duration::from_secs(cycle * 60);
+            s.observe(base, &[conn(TL97C, 1)], &[TL97C]);
+            s.observe(base + Duration::from_secs(5), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+            s.observe(base + Duration::from_secs(10), &[], &[TL97C]);
+            assert!(s.stuck(STUCK_CLOSING_AFTER).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stuck_run_ends_with_anything_else_and_old_readings_count_once() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = StuckClosing::default();
+        s.observe(at(0), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        s.observe(at(60), &[], &[TL97C]);
+        s.observe(at(61), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        s.observe(at(180), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        assert!(s.stuck(STUCK_CLOSING_AFTER).is_empty(), "counted again from 61 s");
+        // An older reading arriving late is ignored, whatever it says.
+        s.observe(at(100), &[], &[TL97C]);
+        s.observe(at(181), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        assert_eq!(s.stuck(STUCK_CLOSING_AFTER), vec![(TL97C, at(61))]);
+        // A light that is not configured is never tracked.
+        let mut s = StuckClosing::default();
+        s.observe(at(0), &[conn(TL120C, BT_DISCONN)], &[TL97C]);
+        s.observe(at(500), &[conn(TL120C, BT_DISCONN)], &[TL97C]);
+        assert!(s.stuck(STUCK_CLOSING_AFTER).is_empty());
+        // Forgetting starts over.
+        let mut s = StuckClosing::default();
+        s.observe(at(0), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        s.observe(at(200), &[conn(TL97C, BT_DISCONN)], &[TL97C]);
+        assert_eq!(s.stuck(STUCK_CLOSING_AFTER).len(), 1);
+        s.forget();
+        assert!(s.stuck(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn the_stuck_closing_limit_outlasts_any_legal_disconnect() {
+        // 32 s is the longest supervision timeout the standard allows.
+        const { assert!(STUCK_CLOSING_AFTER.as_secs() >= 3 * 32) };
+        assert!(STUCK_CLOSING_AFTER < crate::light::LOST_RESET_AFTER);
+        // A connection stuck again soon after a reset is held off like a
+        // stuck discovery, so a fault that comes back cannot loop.
+        assert!(reflap_hold(1) > STUCK_CLOSING_AFTER);
     }
 
     const STUCK: Duration = DISCOVERY_STUCK_AFTER;

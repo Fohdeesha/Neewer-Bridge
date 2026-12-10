@@ -269,8 +269,10 @@ for each source.
   after the link died, so connects do nothing and disconnects never finish).
   The bridge detects this, parks the light and clears the record by
   power-cycling the adapter or, if needed, restarting bluetoothd — see
-  `stale_link_recovery` in the example config. With that turned off,
-  `systemctl restart bluetooth` clears it by hand. The underlying bluetoothd
+  `stale_link_recovery` in the example config. On Linux it also catches a light
+  that a brief adapter hiccup left half-disconnected (Linux has dropped the
+  link, BlueZ still says connected) within about half a minute. With recovery
+  turned off, `systemctl restart bluetooth` clears it by hand. The underlying bluetoothd
   bug is fixed in bluez 5.84 and later; Debian 13 ships 5.82, which still has
   it. If its Bluetooth session is ever refused outright, the bridge restarts
   itself and logs why.
@@ -290,6 +292,8 @@ for each source.
 - **Some lights work, but one that dropped never comes back.** If the log says
   `Bluetooth discovery is stuck`, Linux has stopped scanning, so nothing that
   drops can reconnect; the bridge power-cycles the adapter after three minutes.
+  If Linux is stuck closing a light's old connection, no reconnect to it can
+  finish, and the bridge power-cycles the adapter after two minutes.
   A light that is advertising but hasn't been able to connect for 20 minutes, for
   no reason the bridge can name, gets an adapter power-cycle too, and a
   bluetoothd restart two hours later. A light that has gone quiet (off, flat

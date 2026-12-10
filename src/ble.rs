@@ -88,28 +88,47 @@ pub async fn acquire_adapter(selector: &str) -> Result<Adapter> {
 /// out of the bus within days. So the session is created once and reused;
 /// [`BleStack::rebuild`] discards it only when it is known to be unusable (a
 /// poisoned connection — see [`stack_verdict`]), where a fresh one is the fix.
+///
+/// Discarding one did leak its connection all the same: on 2026-12-09 the
+/// bridge held 33 of them after a week of the D-Bus trips that unanswered
+/// connects caused (see [`connect_and_verify`]). So on Linux the session's own
+/// socket is noted when it is opened, and shut when the session is replaced
+/// (see `session_socket`): the bus then drops the connection, and with it any
+/// replies it was still owed.
 pub struct BleStack {
     manager: Option<Manager>,
+    socket: Option<SessionSocket>,
 }
 
 impl BleStack {
     pub fn new() -> Self {
-        Self { manager: None }
+        Self { manager: None, socket: None }
+    }
+
+    /// Open the session if there is none.
+    async fn ensure(&mut self) -> Result<&Manager> {
+        if self.manager.is_none() {
+            let (manager, socket) = open_session().await?;
+            self.manager = Some(manager);
+            self.socket = socket;
+        }
+        Ok(self.manager.as_ref().expect("just created"))
     }
 
     /// Select the adapter (see [`acquire_adapter`]) on the shared session,
     /// creating the session on first use or after a [`BleStack::rebuild`].
     pub async fn adapter(&mut self, selector: &str) -> Result<Adapter> {
-        if self.manager.is_none() {
-            self.manager = Some(Manager::new().await.context("creating BLE manager")?);
-        }
-        let manager = self.manager.as_ref().expect("just created");
+        let manager = self.ensure().await?;
         select_adapter(manager, selector).await
     }
 
-    /// Discard the session so the next [`BleStack::adapter`] opens a new one.
+    /// Discard the session so the next [`BleStack::adapter`] opens a new one,
+    /// and close its bus connection where it is known (Linux).
     pub fn rebuild(&mut self) {
         self.manager = None;
+        if let Some(socket) = self.socket.take() {
+            close_session(socket);
+        }
     }
 
     /// The shared session, once [`BleStack::adapter`] has opened it — a clone,
@@ -122,11 +141,176 @@ impl BleStack {
     /// (opened if needed). The supervisor polls this while it waits for an
     /// adapter to come back.
     pub async fn adapter_count(&mut self) -> Result<usize> {
-        if self.manager.is_none() {
-            self.manager = Some(Manager::new().await.context("creating BLE manager")?);
-        }
-        let manager = self.manager.as_ref().expect("just created");
+        let manager = self.ensure().await?;
         Ok(manager.adapters().await.context("listing BLE adapters")?.len())
+    }
+}
+
+#[cfg(target_os = "linux")]
+type SessionSocket = session_socket::Sock;
+/// Nothing to note: only BlueZ's sessions are bus connections.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // never made: there is nothing to note
+struct SessionSocket;
+
+/// Open a platform session, noting which bus socket it uses (Linux): the one
+/// socket to the system bus that appeared while it opened. Anything else (none,
+/// or two because another connection opened at the same moment) leaves it
+/// unknown, and that session's connection is simply not closed when replaced,
+/// as before 1.11.2.
+async fn open_session() -> Result<(Manager, Option<SessionSocket>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let before = session_socket::bus_sockets();
+        let manager = Manager::new().await.context("creating BLE manager")?;
+        let socket = match (before, session_socket::bus_sockets()) {
+            (Ok(before), Ok(after)) => session_socket::new_one(&before, &after),
+            (Err(e), _) | (_, Err(e)) => {
+                debug!(error = %e, "cannot list the process's bus connections");
+                None
+            }
+        };
+        if socket.is_none() {
+            debug!("cannot tell which bus connection the new BLE session uses; it stays open if the session is replaced");
+        }
+        Ok((manager, socket))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok((Manager::new().await.context("creating BLE manager")?, None::<SessionSocket>))
+    }
+}
+
+/// Close a replaced session's bus connection (see [`BleStack`]).
+#[cfg(target_os = "linux")]
+fn close_session(socket: SessionSocket) {
+    match session_socket::shut(socket) {
+        Ok(true) => info!("closed the replaced BLE session's D-Bus connection"),
+        Ok(false) => debug!("the replaced BLE session's D-Bus connection had already closed"),
+        Err(e) => warn!(error = %e, "could not close the replaced BLE session's D-Bus connection; it stays open"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn close_session(_socket: SessionSocket) {}
+
+/// Finding and closing a BLE session's own connection to the system bus.
+///
+/// btleplug gives no handle on the connection, and its reader task (which owns
+/// the connection) is detached, so the session cannot be closed through any
+/// API. Its socket can: shutting it down makes the bus daemon drop the
+/// connection, the reader sees the end of the stream and finishes, and libdbus
+/// does not exit the process over it (dbus-rs turns that off for every
+/// connection it opens). The descriptor itself is left for its owner to close.
+#[cfg(target_os = "linux")]
+mod session_socket {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    /// A socket this process holds: its descriptor, and its inode, so a number
+    /// the kernel has since handed to something else is never mistaken for it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Sock {
+        pub fd: i32,
+        pub inode: u64,
+    }
+
+    /// libdbus's system bus when the environment names none.
+    const DEFAULT_SYSTEM_BUS: &str = "/var/run/dbus/system_bus_socket";
+
+    /// The system bus socket's path, from `DBUS_SYSTEM_BUS_ADDRESS` if it is
+    /// set (`unix:path=/run/dbus/system_bus_socket`, maybe with more keys after
+    /// a `,` and more addresses after a `;`; the first is the one used).
+    /// `None` for an address that is not a socket path. Pure.
+    pub fn bus_path(address: Option<&str>) -> Option<PathBuf> {
+        let Some(address) = address else { return Some(PathBuf::from(DEFAULT_SYSTEM_BUS)) };
+        let first = address.split(';').next()?;
+        let keys = first.strip_prefix("unix:")?;
+        keys.split(',').find_map(|kv| kv.strip_prefix("path=")).map(PathBuf::from)
+    }
+
+    /// The inode in a `/proc/self/fd` link such as `socket:[123456]`. Pure.
+    pub fn socket_inode(link: &str) -> Option<u64> {
+        link.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+    }
+
+    /// The one socket in `after` that is not in `before`, if there is exactly
+    /// one. Pure.
+    pub fn new_one(before: &HashSet<Sock>, after: &HashSet<Sock>) -> Option<Sock> {
+        let mut new = after.difference(before);
+        let one = *new.next()?;
+        new.next().is_none().then_some(one)
+    }
+
+    /// Every socket this process holds that is connected to the system bus.
+    pub fn bus_sockets() -> io::Result<HashSet<Sock>> {
+        let bus = bus_path(std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().as_deref())
+            .ok_or_else(|| io::Error::other("the system bus address is not a socket path"))?;
+        let bus = file_id(&bus)?;
+        let mut found = HashSet::new();
+        for entry in std::fs::read_dir("/proc/self/fd")? {
+            let Ok(entry) = entry else { continue };
+            let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+            // Gone since the listing, or not a socket.
+            let Ok(link) = std::fs::read_link(entry.path()) else { continue };
+            let Some(inode) = link.to_str().and_then(socket_inode) else { continue };
+            if peer_path(fd).is_some_and(|peer| file_id(&peer).is_ok_and(|id| id == bus)) {
+                found.insert(Sock { fd, inode });
+            }
+        }
+        Ok(found)
+    }
+
+    fn file_id(path: &Path) -> io::Result<(u64, u64)> {
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// The path a Unix socket is connected to; `None` for any other socket, an
+    /// unnamed peer or an abstract one.
+    fn peer_path(fd: i32) -> Option<PathBuf> {
+        // SAFETY: an all-zero `sockaddr_un` is a valid value of the type.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        // SAFETY: `addr` is a live, exclusively borrowed buffer and `len` holds
+        // its size, which is what getpeername(2) fills and updates.
+        let rc = unsafe { libc::getpeername(fd, &mut addr as *mut libc::sockaddr_un as *mut libc::sockaddr, &mut len) };
+        if rc < 0 || addr.sun_family != libc::AF_UNIX as libc::sa_family_t {
+            return None;
+        }
+        let path_len = (len as usize).saturating_sub(std::mem::size_of::<libc::sa_family_t>());
+        let bytes: Vec<u8> = addr.sun_path[..path_len.min(addr.sun_path.len())]
+            .iter()
+            .map(|&c| c as u8)
+            .take_while(|&b| b != 0)
+            .collect();
+        (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes)))
+    }
+
+    /// Whether descriptor `s.fd` is still the socket `s` was.
+    fn still_held(s: Sock) -> bool {
+        std::fs::read_link(format!("/proc/self/fd/{}", s.fd))
+            .ok()
+            .and_then(|link| link.to_str().and_then(socket_inode))
+            == Some(s.inode)
+    }
+
+    /// Shut `s` down, ending the bus connection on it. Returns whether it was
+    /// still there to shut.
+    pub fn shut(s: Sock) -> io::Result<bool> {
+        if !still_held(s) {
+            return Ok(false);
+        }
+        // SAFETY: shutdown(2) on a descriptor this process holds and that is
+        // still the socket noted (checked just above). It closes nothing.
+        if unsafe { libc::shutdown(s.fd, libc::SHUT_RDWR) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
     }
 }
 
@@ -858,21 +1042,131 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Upper bound on service discovery after a successful connect.
 pub const DISCOVER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long BlueZ's `Connect` may go unanswered before the attempt counts as
+/// failed: what bluez-async allowed before 1.11.2, so a light that cannot
+/// connect is retried at the same pace.
+#[cfg(target_os = "linux")]
+const CONNECT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `connect()` bounded by [`CONNECT_TIMEOUT`] (skipped if already connected).
 async fn connect_bounded(p: &Peripheral) -> Result<()> {
     if p.is_connected().await.unwrap_or(false) {
         return Ok(());
     }
     debug!("connecting…");
-    match tokio::time::timeout(CONNECT_TIMEOUT, p.connect()).await {
+    match tokio::time::timeout(CONNECT_TIMEOUT, platform_connect(p)).await {
         Ok(Ok(())) => {
             // A completed connect proves the session works (a FAILED one proves
             // nothing about the session — that is usually the light or the RF).
             note_ok();
             Ok(())
         }
-        Ok(Err(e)) => Err(e).context("connect failed"),
+        Ok(Err(e)) => Err(e.context("connect failed")),
         Err(_) => bail!("connect timed out after {CONNECT_TIMEOUT:?} (hung platform BLE call)"),
+    }
+}
+
+/// Bring the link up.
+///
+/// On BlueZ, `Connect` goes out on a D-Bus connection of its own first
+/// ([`device_call`]). bluetoothd sometimes never answers a `Connect` that fails
+/// (the weak TL21C, 2026-12): each such call kept one of the 128 reply slots of
+/// the bridge's whole session for good, and every 3 to 10 hours the bus
+/// refused the session outright (`pending replies … reached`, 31 times in a
+/// week, 126–130 unanswered connects between every two). Closing the private
+/// connection returns its slot instead. Once the link is up, btleplug's own
+/// connect gets its answer at once (BlueZ answers `Connect` on a connected
+/// device straight away) and waits for service discovery as it always did.
+#[cfg(target_os = "linux")]
+async fn platform_connect(p: &Peripheral) -> Result<()> {
+    let path = device_call::object_path(&p.id().to_string())?;
+    match device_call::call(path, "Connect", CONNECT_CALL_TIMEOUT).await {
+        device_call::Reply::Done => {}
+        device_call::Reply::Refused(e) => return Err(e),
+        device_call::Reply::NoAnswer => {
+            bail!("Timeout waiting for reply (no answer from bluetoothd within {CONNECT_CALL_TIMEOUT:?})")
+        }
+    }
+    // Lost again already: say so rather than have btleplug start a second
+    // attempt on the shared session, which is exactly the call that leaks.
+    if !p.is_connected().await.unwrap_or(false) {
+        bail!("the link dropped as soon as it came up");
+    }
+    p.connect().await.map_err(anyhow::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn platform_connect(p: &Peripheral) -> Result<()> {
+    Ok(p.connect().await?)
+}
+
+/// `Device1` calls that bluetoothd may never answer, each made on a D-Bus
+/// connection of its own, opened for the call and closed after it.
+///
+/// dbus-daemon keeps a slot for every method call that is still owed a reply,
+/// 128 per connection, and on the system bus it never gives one up by itself.
+/// A call left unanswered on the bridge's shared session therefore cost that
+/// session a slot for good; made here, it costs a connection that is closed a
+/// moment later, which frees the slot. The recovery steps (`recovery.rs`) and
+/// the discovery calls already worked this way.
+#[cfg(target_os = "linux")]
+mod device_call {
+    use std::time::Duration;
+
+    use anyhow::{anyhow, bail, Result};
+    use dbus::blocking::Connection;
+
+    /// How a call ended.
+    #[derive(Debug)]
+    pub enum Reply {
+        Done,
+        /// BlueZ answered with an error, or the call could not be made.
+        Refused(anyhow::Error),
+        /// No answer in the time allowed.
+        NoAnswer,
+    }
+
+    /// The device's object path, from btleplug's id for it on BlueZ
+    /// (`hci0/dev_FA_F8_A9_B9_41_1C`). Anything else is refused rather than
+    /// turned into a path that might name some other object. Pure.
+    pub fn object_path(id: &str) -> Result<String> {
+        let Some((adapter, device)) = id.split_once('/') else {
+            bail!("unexpected BlueZ device id {id:?}");
+        };
+        let adapter = crate::recovery::adapter_object_path(adapter)?;
+        let well_formed = device
+            .strip_prefix("dev_")
+            .is_some_and(|mac| mac.len() == 17 && mac.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_'));
+        if !well_formed {
+            bail!("unexpected BlueZ device id {id:?}");
+        }
+        Ok(format!("{adapter}/{device}"))
+    }
+
+    /// Whether a D-Bus error means no answer came, rather than an answer that
+    /// is an error. Pure.
+    pub fn no_answer(name: Option<&str>) -> bool {
+        matches!(name, Some("org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout"))
+    }
+
+    pub async fn call(path: String, method: &'static str, timeout: Duration) -> Reply {
+        let joined = tokio::task::spawn_blocking(move || {
+            let conn = match Connection::new_system() {
+                Ok(conn) => conn,
+                Err(e) => return Reply::Refused(anyhow!("connecting to the system D-Bus: {e}")),
+            };
+            let proxy = conn.with_proxy("org.bluez", path.as_str(), timeout);
+            match proxy.method_call::<(), _, _, _>("org.bluez.Device1", method, ()) {
+                Ok(()) => Reply::Done,
+                Err(e) if no_answer(e.name()) => Reply::NoAnswer,
+                // BlueZ's own words, as btleplug showed them before 1.11.2
+                // (`le-connection-abort-by-local`).
+                Err(e) => Reply::Refused(anyhow!("{}", e.message().or(e.name()).unwrap_or("D-Bus call failed"))),
+            }
+            // `conn` closes here, and the bus forgets any reply still owed on it.
+        })
+        .await;
+        joined.unwrap_or_else(|e| Reply::Refused(anyhow!("D-Bus call task: {e}")))
     }
 }
 
@@ -1119,14 +1413,16 @@ pub enum DisconnectOutcome {
     Failed(anyhow::Error),
     /// No answer within [`DISCONNECT_TIMEOUT`]. On BlueZ this means the daemon's
     /// record of the device is stale — it is still marked connected with no
-    /// link behind it — and the call will never be answered. Each such call
-    /// permanently occupies one of the connection's 128 D-Bus reply slots, so a
-    /// caller must not simply try again.
+    /// link behind it — and the call will never be answered. Trying again only
+    /// waits as long again for the same silence, so a caller must not simply
+    /// retry (and before 1.11.2 each such call also held one of the shared
+    /// session's 128 D-Bus reply slots for good).
     Hung,
 }
 
 /// Classify a bounded disconnect: `None` = the timeout elapsed. Pure, so the
 /// mapping is pinned by a test without a peripheral.
+#[cfg(any(not(target_os = "linux"), test))]
 fn classify_disconnect(res: Option<Result<()>>) -> DisconnectOutcome {
     match res {
         Some(Ok(())) => DisconnectOutcome::Done,
@@ -1136,6 +1432,30 @@ fn classify_disconnect(res: Option<Result<()>>) -> DisconnectOutcome {
 }
 
 /// Drop a connection, bounded by [`DISCONNECT_TIMEOUT`], reporting what happened.
+///
+/// On BlueZ the call goes out on a connection of its own ([`device_call`]), so
+/// a disconnect left unanswered (a stale record) no longer costs the shared
+/// session a reply slot; before 1.11.2 each stale-record episode cost two.
+#[cfg(target_os = "linux")]
+pub async fn disconnect_outcome(p: &Peripheral) -> DisconnectOutcome {
+    let path = match device_call::object_path(&p.id().to_string()) {
+        Ok(path) => path,
+        Err(e) => return DisconnectOutcome::Failed(e.context("disconnect failed")),
+    };
+    disconnect_reply(device_call::call(path, "Disconnect", DISCONNECT_TIMEOUT).await)
+}
+
+/// What a disconnect's reply means. Pure.
+#[cfg(target_os = "linux")]
+fn disconnect_reply(reply: device_call::Reply) -> DisconnectOutcome {
+    match reply {
+        device_call::Reply::Done => DisconnectOutcome::Done,
+        device_call::Reply::Refused(e) => DisconnectOutcome::Failed(e.context("disconnect failed")),
+        device_call::Reply::NoAnswer => DisconnectOutcome::Hung,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub async fn disconnect_outcome(p: &Peripheral) -> DisconnectOutcome {
     let res = tokio::time::timeout(DISCONNECT_TIMEOUT, p.disconnect())
         .await
@@ -1287,6 +1607,164 @@ mod tests {
         // ...and the plain Result form reports it as an error that names the cause.
         let e = anyhow::anyhow!("d-bus");
         assert!(matches!(classify_disconnect(Some(Err(e))), DisconnectOutcome::Failed(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_call_targets_exactly_the_object_btleplug_uses() {
+        // btleplug's id for a BlueZ device is its object path without
+        // `/org/bluez/`, as `p.id().to_string()` gives it.
+        assert_eq!(
+            device_call::object_path("hci0/dev_FA_F8_A9_B9_41_1C").unwrap(),
+            "/org/bluez/hci0/dev_FA_F8_A9_B9_41_1C"
+        );
+        assert_eq!(
+            device_call::object_path("hci12/dev_d6_50_f2_f6_bb_1b").unwrap(),
+            "/org/bluez/hci12/dev_d6_50_f2_f6_bb_1b"
+        );
+        for bad in [
+            "",
+            "hci0",
+            "dev_FA_F8_A9_B9_41_1C",
+            "hci0/",
+            "hci0/dev_FA_F8_A9_B9_41",
+            "hci0/dev_FA_F8_A9_B9_41_1C_00",
+            "hci0/dev_FA:F8:A9:B9:41:1C",
+            "hci0/service0010",
+            "hci0/dev_FA_F8_A9_B9_41_1C/service0010",
+            "hci0/../dev_FA_F8_A9_B9_41_1C",
+            "hci 0/dev_FA_F8_A9_B9_41_1C",
+            "FA:F8:A9:B9:41:1C",
+        ] {
+            assert!(device_call::object_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_silence_counts_as_no_answer() {
+        // libdbus reports its own timeout as NoReply; dbus-rs's async side as
+        // Timeout ("Timeout waiting for reply").
+        assert!(device_call::no_answer(Some("org.freedesktop.DBus.Error.NoReply")));
+        assert!(device_call::no_answer(Some("org.freedesktop.DBus.Error.Timeout")));
+        // Every answer that is an error is an answer: for a disconnect that is
+        // "Failed", never the stale-record signature.
+        for answer in [
+            None,
+            Some("org.bluez.Error.Failed"),
+            Some("org.bluez.Error.NotConnected"),
+            Some("org.bluez.Error.InProgress"),
+            Some("org.freedesktop.DBus.Error.UnknownObject"),
+            Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            Some("org.freedesktop.DBus.Error.Disconnected"),
+            Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+        ] {
+            assert!(!device_call::no_answer(answer), "{answer:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disconnect_reply_maps_as_the_bounded_call_did() {
+        use device_call::Reply;
+        assert!(matches!(disconnect_reply(Reply::Done), DisconnectOutcome::Done));
+        assert!(matches!(disconnect_reply(Reply::NoAnswer), DisconnectOutcome::Hung));
+        match disconnect_reply(Reply::Refused(anyhow::anyhow!("Not Connected"))) {
+            DisconnectOutcome::Failed(e) => assert_eq!(format!("{e:#}"), "disconnect failed: Not Connected"),
+            other => panic!("{other:?}"),
+        }
+        // A call that cannot be answered in time is given the same time as before.
+        assert_eq!(DISCONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(CONNECT_CALL_TIMEOUT, Duration::from_secs(30));
+        assert!(CONNECT_CALL_TIMEOUT < CONNECT_TIMEOUT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_bus_path_comes_from_the_address() {
+        use session_socket::bus_path;
+        use std::path::PathBuf;
+        assert_eq!(bus_path(None), Some(PathBuf::from("/var/run/dbus/system_bus_socket")));
+        assert_eq!(
+            bus_path(Some("unix:path=/run/dbus/system_bus_socket")),
+            Some(PathBuf::from("/run/dbus/system_bus_socket"))
+        );
+        assert_eq!(
+            bus_path(Some("unix:path=/run/dbus/system_bus_socket,guid=0123;tcp:host=x,port=1")),
+            Some(PathBuf::from("/run/dbus/system_bus_socket"))
+        );
+        assert_eq!(bus_path(Some("unix:guid=1,path=/tmp/bus")), Some(PathBuf::from("/tmp/bus")));
+        // Not a socket path: nothing to compare peers against.
+        for other in ["unix:abstract=/tmp/dbus-x", "tcp:host=localhost,port=1", "", "path=/tmp/bus"] {
+            assert_eq!(bus_path(Some(other)), None, "{other:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_known_by_its_proc_link_and_only_a_single_new_one_counts() {
+        use session_socket::{new_one, socket_inode, Sock};
+        use std::collections::HashSet;
+        assert_eq!(socket_inode("socket:[123456]"), Some(123_456));
+        for other in ["pipe:[123]", "anon_inode:[eventfd]", "/dev/null", "socket:[]", "socket:[12a]", "socket:123"] {
+            assert_eq!(socket_inode(other), None, "{other:?}");
+        }
+        let s = |fd, inode| Sock { fd, inode };
+        let before: HashSet<_> = [s(3, 10), s(9, 11)].into();
+        assert_eq!(new_one(&before, &[s(3, 10), s(9, 11), s(12, 40)].into()), Some(s(12, 40)));
+        // A descriptor number reused for a new connection is a new socket.
+        assert_eq!(new_one(&before, &[s(3, 10), s(9, 99)].into()), Some(s(9, 99)));
+        // None new, or two at once: cannot tell which is the session's.
+        assert_eq!(new_one(&before, &before), None);
+        assert_eq!(new_one(&before, &[s(3, 10), s(12, 40), s(13, 41)].into()), None);
+        // One closing meanwhile does not hide the new one.
+        assert_eq!(new_one(&before, &[s(12, 40)].into()), Some(s(12, 40)));
+    }
+
+    /// Against the real system bus where there is one (the VMs; a CI runner
+    /// may have none, and then this proves nothing and says so): a session
+    /// opened through [`BleStack`] is found, and replacing it makes the bus
+    /// daemon drop its connection.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_replaced_session_leaves_the_bus() {
+        let Ok(bus) = dbus::blocking::Connection::new_system() else {
+            eprintln!("no system bus here; skipped");
+            return;
+        };
+        let mine = || -> usize {
+            let proxy = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(5));
+            let (names,): (Vec<String>,) = proxy.method_call("org.freedesktop.DBus", "ListNames", ()).unwrap();
+            names
+                .iter()
+                .filter(|n| n.starts_with(':'))
+                .filter(|n| {
+                    let pid: Result<(u32,), _> =
+                        proxy.method_call("org.freedesktop.DBus", "GetConnectionUnixProcessID", (n.as_str(),));
+                    pid.is_ok_and(|(pid,)| pid == std::process::id())
+                })
+                .count()
+        };
+        let before = mine();
+        let mut stack = BleStack::new();
+        // No adapter needed: listing them opens the session either way.
+        let _ = stack.adapter_count().await;
+        assert!(stack.socket.is_some(), "the new session's socket was not identified");
+        assert_eq!(mine(), before + 1);
+        stack.rebuild();
+        // The daemon notices the shut socket at once; give it a moment.
+        for _ in 0..50 {
+            if mine() == before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(mine(), before, "the replaced session is still on the bus");
+        // And a fresh one opens and is noted as before.
+        let _ = stack.adapter_count().await;
+        assert!(stack.socket.is_some());
+        assert_eq!(mine(), before + 1);
+        stack.rebuild();
     }
 
     #[test]
