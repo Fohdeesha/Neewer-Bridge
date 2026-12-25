@@ -24,9 +24,8 @@ const TAG_XY: u8 = 0xB9;
 // needs this MAC-embedded form (matching how its FX `0x91` and pixel `0xB0`
 // frames are also MAC-embedded).
 const TAG_XY_MAC: u8 = 0xB7;
-// RGBCW: direct `0xA8` (ignored on the TL120C — probe-only) / by-MAC `0xA9` (works —
-// the production frame, hardware-confirmed 2026-07-01; an earlier "both ignored"
-// verdict was a malformed-frame bug, see [`rgbcw_mac`]). See [`rgbcw`] / [`rgbcw_mac`].
+// RGBCW: direct `0xA8` (ignored on the TL120C, probe-only, see [`rgbcw`]) / by-MAC
+// `0xA9` (works, the production frame, see [`rgbcw_mac`]).
 const TAG_RGBCW: u8 = 0xA8;
 const TAG_RGBCW_MAC: u8 = 0xA9;
 // Old 9-scene FX (`0x88`) — the classic simple effect family (squad car, ambulance,
@@ -153,10 +152,9 @@ pub fn rgbcw(brr: u8, r: u8, g: u8, b: u8, cw: u8, ww: u8, dec_brr: u8) -> Vec<u
 ///
 /// ✅ **The production RGBCW frame** (driver `Mode::Rgbcw`). Hardware-confirmed on the
 /// TL120C (2026-07-01: green→blue tracked) — the MAC-addressed form renders where the
-/// direct `0xA8` is ignored, exactly like XY (`0xB7` vs `0xB9`). The earlier "RGBCW
-/// ignored, removed" result was a **malformed old frame** (an erroneous trailing `00`
-/// made LEN≠payload, which the two-chip UART reframer drops); this byte-exact frame
-/// works. `dec_brr` (decimal-brightness fraction) is 0 for whole-percent brightness.
+/// direct `0xA8` is ignored, exactly like XY (`0xB7` vs `0xB9`). LEN must match the
+/// payload exactly: the fixture drops the frame otherwise. `dec_brr`
+/// (decimal-brightness fraction) is 0 for whole-percent brightness.
 #[allow(clippy::too_many_arguments)] // mirrors the app's RGBCW arg list (matches infinity::fx)
 pub fn rgbcw_mac(mac: [u8; 6], brr: u8, r: u8, g: u8, b: u8, cw: u8, ww: u8, dec_brr: u8) -> Vec<u8> {
     let mut f = vec![PREFIX, TAG_RGBCW_MAC, 0x0E];

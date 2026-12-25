@@ -183,10 +183,34 @@ const SEQ_MAX_KEYS: usize = 1024;
 /// A packet is **fresh** when sequencing is disabled (0), the key is new, the
 /// key has been idle past the reset window, or the wrapped distance from the
 /// last accepted sequence is 1..=127. Duplicates (distance 0) and late packets
-/// (distance ≥128) are stale.
+/// (distance ≥128) are stale. A sender that repeats one number over and over
+/// is not counting at all, and its number is ignored like a 0.
 pub struct SeqTracker {
     idle_reset: Duration,
-    map: HashMap<(IpAddr, u16), (u8, Instant)>,
+    map: HashMap<(IpAddr, u16), Counted>,
+}
+
+/// The last accepted packet of one sender.
+struct Counted {
+    seq: u8,
+    at: Instant,
+    /// How often its number has come again since, without any other.
+    repeats: u8,
+}
+
+/// How often the same number has to come again before it is taken for a sender
+/// that does not count. A network can deliver a packet twice, not this often.
+const SEQ_STUCK_AFTER: u8 = 4;
+
+/// What [`SeqTracker::check`] makes of a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seq {
+    /// Use it.
+    Fresh,
+    /// Drop it: a duplicate, or one that was overtaken.
+    Stale,
+    /// Use it, and this sender's number from now on is ignored. Reported once.
+    Stuck,
 }
 
 impl SeqTracker {
@@ -200,39 +224,66 @@ impl SeqTracker {
         Self { idle_reset, map: HashMap::new() }
     }
 
-    /// Record `seq` for (`src`, `port_address`) and report whether the packet
-    /// should be processed (`true`) or dropped as stale/duplicate (`false`).
+    /// [`SeqTracker::check`], reduced to whether to use the packet.
     pub fn is_fresh(&mut self, src: IpAddr, port_address: u16, seq: u8) -> bool {
+        self.check(src, port_address, seq) != Seq::Stale
+    }
+
+    /// Record `seq` for (`src`, `port_address`) and say what to do with the
+    /// packet.
+    pub fn check(&mut self, src: IpAddr, port_address: u16, seq: u8) -> Seq {
         if seq == 0 {
-            return true; // sender disabled sequencing
+            return Seq::Fresh; // sender disabled sequencing
         }
-        let now = Instant::now();
-        // Cap the map exactly as the merger caps its universe map: only a key
-        // that would GROW it can trigger the reset. `len() > CAP` let the map
-        // reach CAP + 1, and it also cleared on packets from senders already
-        // tracked — throwing away live sequence state the cap never needed to
-        // reclaim.
+        let now = crate::clock::now();
+        // Only a key that would grow the map may clear it: tracked senders must
+        // not lose their state to the cap.
         let key = (src, port_address);
         if !self.map.contains_key(&key) && self.map.len() >= SEQ_MAX_KEYS {
             self.map.clear();
         }
         match self.map.get_mut(&key) {
-            Some((last, seen)) if now.duration_since(*seen) < self.idle_reset => {
+            Some(last) if now.duration_since(last.at) < self.idle_reset => {
                 // Wrapped distance from the last accepted sequence. The sender
                 // skips 0 on wrap (…, 0xFF, 0x01, …), which wrapping_sub handles
                 // naturally (0x01 − 0xFF = 2).
-                let delta = seq.wrapping_sub(*last);
-                let fresh = (1..=127).contains(&delta);
-                if fresh {
-                    *last = seq;
-                    *seen = now;
+                match seq.wrapping_sub(last.seq) {
+                    0 if last.repeats >= SEQ_STUCK_AFTER => {
+                        last.at = now;
+                        Seq::Fresh
+                    }
+                    0 => {
+                        last.repeats += 1;
+                        if last.repeats < SEQ_STUCK_AFTER {
+                            return Seq::Stale;
+                        }
+                        last.at = now;
+                        Seq::Stuck
+                    }
+                    1..=127 => {
+                        *last = Counted { seq, at: now, repeats: 0 };
+                        Seq::Fresh
+                    }
+                    _ => Seq::Stale,
                 }
-                fresh
+            }
+            // Idle past the reset window: accept and resync. A slow sender that
+            // never counts gets here every other packet.
+            Some(last) if last.seq == seq && last.repeats < SEQ_STUCK_AFTER => {
+                (last.at, last.repeats) = (now, last.repeats + 1);
+                if last.repeats < SEQ_STUCK_AFTER {
+                    Seq::Fresh
+                } else {
+                    Seq::Stuck
+                }
+            }
+            Some(last) if last.seq == seq => {
+                last.at = now;
+                Seq::Fresh
             }
             _ => {
-                // New key, or idle past the reset window: accept and resync.
-                self.map.insert(key, (seq, now));
-                true
+                self.map.insert(key, Counted { seq, at: now, repeats: 0 });
+                Seq::Fresh
             }
         }
     }
@@ -390,11 +441,8 @@ mod tests {
     #[test]
     fn seq_key_cap_never_exceeds_the_limit_or_evicts_a_live_sender() {
         // The cap is defensive (a spoofed-source flood must not grow the map
-        // without bound), so it must (a) actually hold at SEQ_MAX_KEYS — the old
-        // `len() > CAP` check let the map reach CAP + 1 — and (b) only fire for
-        // a key that would GROW the map. It used to clear on ANY packet once
-        // over the cap, discarding live sequence state for senders that were
-        // already tracked and did not need reclaiming.
+        // without bound). It must hold at exactly SEQ_MAX_KEYS, and only a key
+        // that would grow the map may clear it.
         let mut t = SeqTracker::new();
         for i in 0..SEQ_MAX_KEYS {
             assert!(t.is_fresh(ip(1), i as u16, 1));
@@ -413,12 +461,10 @@ mod tests {
         assert_eq!(t.map.len(), 1);
     }
 
-    /// Regression test for the Windows oversized-datagram bug: `recv_from` into
-    /// a too-small buffer FAILS on Windows (WSAEMSGSIZE, os error 10040) instead
-    /// of truncating like Linux, and any listener error is fatal by design — so
-    /// with the old 1024-byte buffer, one junk datagram from anywhere on the LAN
-    /// killed the whole bridge. The buffer now covers the maximum UDP payload:
-    /// `serve` must survive oversized garbage and keep processing ArtDmx.
+    /// `recv_from` into a buffer that is too small FAILS on Windows (WSAEMSGSIZE,
+    /// os error 10040) instead of truncating like Linux, and any listener error
+    /// is fatal by design, so the buffer has to hold the largest UDP payload: a
+    /// junk datagram from anywhere on the LAN must not end the bridge.
     #[tokio::test]
     async fn serve_survives_oversized_datagrams() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -429,7 +475,6 @@ mod tests {
         }));
 
         let send = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // 2000 bytes: the size empirically confirmed to kill the old listener.
         send.send_to(&[0u8; 2000], addr).await.unwrap();
         // The maximum UDP payload (65,507 B): must be received whole, not error.
         // (Guarded send: some loopback stacks cap the send size — the datagram
@@ -460,5 +505,49 @@ mod tests {
         assert_eq!(received.data, vec![10, 20, 30]);
         assert!(!server.is_finished(), "serve() must not have returned");
         server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_that_never_counts_is_used_all_the_same() {
+        // 40 packets a second, every one stamped 5.
+        let mut t = SeqTracker::new();
+        let mut seen = Vec::new();
+        for _ in 0..400 {
+            seen.push(t.check(ip(1), 0, 5));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(seen.iter().filter(|s| **s == Seq::Stale).count(), usize::from(SEQ_STUCK_AFTER) - 1);
+        assert_eq!(seen.iter().filter(|s| **s == Seq::Stuck).count(), 1, "said once");
+        // A pause of any length changes nothing for good, and a number that
+        // moves again is followed again.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(t.check(ip(1), 0, 5), Seq::Fresh);
+        assert_eq!(t.check(ip(1), 0, 6), Seq::Fresh);
+        assert_eq!(t.check(ip(1), 0, 5), Seq::Stale);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_sender_that_never_counts_is_used_too() {
+        // One packet a second, every one stamped 5.
+        let mut t = SeqTracker::new();
+        let mut seen = Vec::new();
+        for _ in 0..600 {
+            seen.push(t.check(ip(1), 0, 5));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let dropped = seen.iter().filter(|s| **s == Seq::Stale).count();
+        assert!(dropped < usize::from(SEQ_STUCK_AFTER), "{dropped} dropped");
+        assert_eq!(seen.iter().filter(|s| **s == Seq::Stuck).count(), 1, "said once");
+    }
+
+    #[test]
+    fn a_network_that_delivers_everything_twice_is_not_a_stuck_sender() {
+        let mut t = SeqTracker::new();
+        for n in 1..=200u8 {
+            assert_eq!(t.check(ip(1), 0, n), Seq::Fresh);
+            for _ in 1..SEQ_STUCK_AFTER {
+                assert_eq!(t.check(ip(1), 0, n), Seq::Stale, "copy of {n}");
+            }
+        }
     }
 }

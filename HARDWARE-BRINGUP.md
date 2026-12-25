@@ -44,14 +44,15 @@ Writes a `[[lights]]` block. (`--blink` would also blink it; skip if step 1 did.
 ```sh
 neewer-bridge -v run --config bringup.toml > bringup.log 2>&1 &
 ```
-Expect in the log, in order: `using BLE adapter`, `ArtNet listener bound`,
-`BLE discovery-scan coordinator started`, one `configuring light` line per
-fixture (naming its profile, channels and the **label** every later line for
-that light is tagged with), then `connecting` → `connected` → `session active`.
-The light powers on (power_on_connect) and shows the initial 50% / 3200K state.
+Expect in the log: `ArtNet listener bound`, `using BLE adapter`, one
+`configuring light` line per fixture (naming its profile, channels and the
+**label** every later line for that light is tagged with), then `connecting` →
+`connected`. The light powers on (power_on_connect) and shows the initial 50% /
+3200K state.
 
-Note the discovery scan is on-demand and duty-cycled, so it is not running once
-every light is connected; its per-burst lines are at `debug` (`-v`).
+The discovery scan runs only while a light needs it, in bursts; its per-burst
+lines are at `debug` (`-v`), and so is `session active`, which names the check
+used to tell whether the link is alive.
 
 ## 4. Drive it and verify the exact bytes
 
@@ -73,8 +74,8 @@ Stream to exercise the coalescing flush (only changed states should be written):
 ```sh
 neewer-bridge artnet-send --universe 0 --address 1 --channels 200,128 --hz 40 --seconds 3
 ```
-At 40 Hz in but a 15 Hz flush cap, you should see far fewer than 120 BLE writes,
-and none while the value is constant.
+At 40 Hz in but a 15 Hz flush cap, you should see far fewer than 120 BLE writes:
+a value that stays the same is sent once, then again every `refresh_secs`.
 
 ## 5. Reliability checks
 
@@ -88,7 +89,7 @@ and none while the value is constant.
   `connection probe failed` with a rising `failures` count (its `probe` field says
   which check ran: `GATT read` on Windows, `status write` on Linux);
   it either clears with `connection probe recovered` or, at 3 in a row, ends the
-  session (`session ended; will reconnect`) and reconnects.
+  session (`session ended; reconnecting`).
 - **Failsafe:** set `[failsafe] mode="poweroff"` / `timeout_secs=3`, run, send one
   packet, then stop. After ~3 s the log shows
   `ArtNet lost for this universe — applying failsafe` and a power-off write;
@@ -100,6 +101,5 @@ and none while the value is constant.
 - `scan` output proving real MAC.
 - A `bringup.log` excerpt showing mapped DMX → expected BLE bytes (step 4 table).
 - A reconnect cycle in the log.
-- Note any model-specific quirks (driver needed, whether a readable
-  characteristic exists for the liveness probe, CCT range) back into the
-  README's hardware notes.
+- Any model-specific quirks (driver needed, whether a readable characteristic
+  exists for the liveness probe, CCT range); the catalog is `models.toml`.

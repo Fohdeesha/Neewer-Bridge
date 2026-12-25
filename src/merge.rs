@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -33,7 +34,7 @@ use tokio::task::JoinSet;
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, trace, warn};
 
-use crate::artnet::{self, ArtDmx, SeqTracker};
+use crate::artnet::{self, ArtDmx, Seq, SeqTracker};
 
 /// Channels in a DMX universe (the merger's per-universe buffer size).
 const DMX_CHANNELS: usize = artnet::DMX_UNIVERSE_SIZE as usize;
@@ -134,6 +135,14 @@ impl Merger {
 
     pub fn timeout_enabled(&self) -> bool {
         !self.timeout.is_zero()
+    }
+
+    /// Go on at `now` after a time nobody was listening: no source counts as
+    /// having been silent for it.
+    fn resume(&mut self, now: Instant) {
+        for lane in self.universes.values_mut().flat_map(|u| &mut u.lanes).flatten() {
+            lane.last_seen = now;
+        }
     }
 
     /// How many inputs this merger was built for. [`serve_all`] checks its
@@ -342,6 +351,22 @@ fn note_sender(
     (first != src).then_some(first)
 }
 
+/// A [`Merger`] that outlives the [`serve_all`] using it. Which source has a
+/// channel in `ltp` depends on who changed it last, and a new merger would give
+/// it to whoever sends first.
+#[derive(Clone)]
+pub struct SharedMerger(Arc<Mutex<Merger>>);
+
+impl SharedMerger {
+    pub fn new(merger: Merger) -> Self {
+        SharedMerger(Arc::new(Mutex::new(merger)))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Merger> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// One bound ArtNet input socket + its log label.
 pub struct Input {
     pub sock: UdpSocket,
@@ -352,7 +377,7 @@ pub struct Input {
 /// one shared setup path for `run` and `monitor`, so the monitor provably runs
 /// the identical pipeline the bridge does. Any bind failure is a hard error
 /// (callers treat it as fatal at startup).
-pub async fn bind_inputs(artnet_cfg: &crate::config::ArtNet) -> Result<(Vec<Input>, Merger)> {
+pub async fn bind_inputs(artnet_cfg: &crate::config::ArtNet) -> Result<(Vec<Input>, SharedMerger)> {
     let mut bound = Vec::new();
     for inp in artnet_cfg.resolved_inputs() {
         bound.push(Input {
@@ -367,21 +392,15 @@ pub async fn bind_inputs(artnet_cfg: &crate::config::ArtNet) -> Result<(Vec<Inpu
         Duration::from_secs(artnet_cfg.merge_timeout_secs),
         bound.len(),
     );
-    Ok((bound, merger))
+    Ok((bound, SharedMerger::new(merger)))
 }
 
 /// Which port-addresses [`serve_all`] should actually merge.
 ///
 /// ArtNet is routinely **broadcast** on a lighting LAN, so a bridge driving one
-/// universe can easily see traffic for a dozen it has no light patched to. Every
-/// such packet used to allocate a lane set and run a full 512-channel merge for
-/// a universe whose result nothing would ever read (up to the 1024-universe cap:
-/// ~1 KB of merged buffer plus 536 B per input, each). `run` therefore declares
-/// the universes it maps and the rest are dropped straight after `on_raw`.
-///
-/// This mirrors the rule `bridge::note_artnet` already applies to the failsafe
-/// clocks — foreign universes must not count as signal — and applies it to the
-/// merge state as well.
+/// universe can easily see traffic for a dozen it has no light patched to. `run`
+/// declares the universes it maps, and the rest are dropped straight after
+/// `on_raw` instead of being merged for nobody.
 #[derive(Debug, Clone)]
 pub enum Interest {
     /// Merge every universe that arrives. `monitor` uses this: it exists to
@@ -406,9 +425,25 @@ impl Interest {
     }
 }
 
+/// Why [`serve_all`] hands over a universe's merged data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// A packet for it arrived. `changed` says whether that moved the output.
+    Packet { changed: bool },
+    /// A source has been silent too long and what the others last sent took
+    /// over. No packet arrived.
+    SourceLost,
+}
+
+impl Cause {
+    /// Whether the output moved.
+    pub fn changed(self) -> bool {
+        self != Cause::Packet { changed: false }
+    }
+}
+
 /// Receive on every input, sequence-filter per input, merge, and hand the
-/// merged per-universe data to `on_merged` (with a changed flag, so callers
-/// can skip work when a refresh didn't move the output). `on_raw` fires for
+/// merged per-universe data to `on_merged`, saying why. `on_raw` fires for
 /// **every** valid ArtDmx (before the stale-sequence drop AND before the
 /// `interest` filter) — the bridge feeds its failsafe timer from it, `monitor`
 /// its per-packet log. Any listener socket dying is fatal (returns `Err`),
@@ -420,21 +455,25 @@ impl Interest {
 /// exact merge pipeline the bridge runs.
 pub async fn serve_all<R, M>(
     inputs: Vec<Input>,
-    mut merger: Merger,
+    merger: SharedMerger,
     interest: Interest,
     mut on_raw: R,
     mut on_merged: M,
 ) -> Result<()>
 where
     R: FnMut(usize, &str, SocketAddr, &ArtDmx),
-    M: FnMut(u16, &[u8], bool),
+    M: FnMut(u16, &[u8], Cause),
 {
     let n = inputs.len();
-    if n != merger.input_count() {
+    let (built_for, expires) = {
+        let mut merger = merger.lock();
+        merger.resume(Instant::now());
+        (merger.input_count(), merger.timeout_enabled())
+    };
+    if n != built_for {
         anyhow::bail!(
-            "internal: {n} ArtNet inputs bound but the merger was built for {} — \
-             build both with bind_inputs()",
-            merger.input_count()
+            "internal: {n} ArtNet inputs bound but the merger was built for {built_for} — \
+             build both with bind_inputs()"
         );
     }
     let labels: Vec<String> = inputs.iter().map(|i| i.label.clone()).collect();
@@ -467,19 +506,15 @@ where
     let mut seq: Vec<SeqTracker> = (0..n).map(|_| SeqTracker::new()).collect();
     // Source-expiry only matters across inputs; with one input the failsafe
     // already covers total loss, so skip the prune ticks entirely.
-    let prune_enabled = merger.timeout_enabled() && n > 1;
-    // The merger keeps one lane per INPUT, not per sender — so two consoles
-    // pointed at the same socket share a lane and the merge rules can no longer
-    // tell them apart (in `ltp` the "last changed" test compares each source
-    // against the OTHER's last value, and an override stops being sticky).
-    // Detect it and say so ONCE PER INPUT for the whole run (`shared_warned`):
-    // the remedy is the same however many universes collide on that input —
-    // give it its own [[artnet.inputs]] entry — so one warning carries
-    // everything the operator needs, and a badly-wired input can't spam the log.
-    // Only meaningful while merging is actually active — with one input the
-    // merger is a pass-through.
+    let prune_enabled = expires && n > 1;
+    // The merger keeps one lane per INPUT, not per sender, so it cannot tell two
+    // consoles on the same socket apart (in `ltp` each would count as a change
+    // against the OTHER's last value). Said once per input for the whole run: the
+    // remedy, an [[artnet.inputs]] entry of its own, covers every universe. With
+    // one input nothing is merged.
     let mut senders: HashMap<(usize, u16), std::net::IpAddr> = HashMap::new();
     let mut shared_warned: Vec<bool> = vec![false; n];
+    let mut stuck_warned: Vec<bool> = vec![false; n];
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -511,10 +546,22 @@ where
                 // a late datagram can't briefly re-apply an old state. Tracked
                 // per input: the same console feeding two inputs runs an
                 // independent sequence stream on each socket.
-                if !seq[idx].is_fresh(src.ip(), pkt.port_address, pkt.sequence) {
-                    debug!(input = %labels[idx], %src, port = pkt.port_address,
-                           seq = pkt.sequence, "stale ArtDmx dropped");
-                    continue;
+                match seq[idx].check(src.ip(), pkt.port_address, pkt.sequence) {
+                    Seq::Fresh => {}
+                    Seq::Stale => {
+                        debug!(input = %labels[idx], %src, port = pkt.port_address,
+                               seq = pkt.sequence, "stale ArtDmx dropped");
+                        continue;
+                    }
+                    Seq::Stuck => {
+                        if !std::mem::replace(&mut stuck_warned[idx], true) {
+                            warn!(
+                                input = %labels[idx], %src, port = pkt.port_address, seq = pkt.sequence,
+                                "this ArtNet source stamps every packet with the same sequence number, so \
+                                 the number is ignored and packets that arrive out of order cannot be told"
+                            );
+                        }
+                    }
                 }
                 if n > 1 && !shared_warned[idx] {
                     if let Some(first) =
@@ -531,9 +578,10 @@ where
                         );
                     }
                 }
+                let mut merger = merger.lock();
                 let (changed, merged) =
                     merger.ingest(idx, pkt.port_address, &pkt.data, Instant::now());
-                on_merged(pkt.port_address, merged, changed);
+                on_merged(pkt.port_address, merged, Cause::Packet { changed });
             }
             Some(res) = listeners.join_next() => {
                 // Any listener socket dying is fatal — a supervisor must see it.
@@ -546,10 +594,11 @@ where
                 });
             }
             _ = tick.tick(), if prune_enabled => {
+                let mut merger = merger.lock();
                 // prune() only reports universes whose output changed.
                 for pa in merger.prune(Instant::now()) {
                     if let Some(m) = merger.merged(pa) {
-                        on_merged(pa, m, true);
+                        on_merged(pa, m, Cause::SourceLost);
                     }
                 }
             }
@@ -695,6 +744,18 @@ mod tests {
     }
 
     #[test]
+    fn time_nobody_was_listening_is_not_a_silence() {
+        let t0 = Instant::now();
+        let mut m = merger(MergeMode::Ltp, 10, 2);
+        m.ingest(0, 0, &[5], t0);
+        m.ingest(1, 0, &[9], t0);
+        m.resume(at(t0, 60));
+        assert_eq!(m.ingest(0, 0, &[5], at(t0, 61)).1, &[9], "it has not come back from anywhere");
+        assert_eq!(m.prune(at(t0, 71)), vec![0], "the other one really is silent");
+        assert_eq!(m.merged(0).unwrap(), &[5]);
+    }
+
+    #[test]
     fn universes_are_independent() {
         let t0 = Instant::now();
         let mut m = merger(MergeMode::Htp, 10, 2);
@@ -770,7 +831,7 @@ mod tests {
                 Input { sock: s1, label: "primary".into() },
                 Input { sock: s2, label: "second".into() },
             ],
-            Merger::new(MergeMode::Htp, Duration::from_secs(10), 2),
+            SharedMerger::new(Merger::new(MergeMode::Htp, Duration::from_secs(10), 2)),
             Interest::All,
             move |_idx, label, _src, _pkt| raw2.lock().unwrap().push(label.to_string()),
             move |pa, data, _changed| merged2.lock().unwrap().push((pa, data.to_vec())),
@@ -817,10 +878,9 @@ mod tests {
 
     #[tokio::test]
     async fn serve_all_rejects_a_merger_sized_for_a_different_input_count() {
-        // A mismatched (sockets, merger) pair used to panic inside a spawned
-        // listener task on the first packet — `ingest`'s bounds assert. Fail at
-        // the call instead. Both real call sites go through `bind_inputs`, so
-        // this only guards the API.
+        // At the call, not on the first packet inside a spawned listener task.
+        // Both real call sites go through `bind_inputs`, so this only guards the
+        // API.
         let (s1, _) = bind_local().await;
         let (s2, _) = bind_local().await;
         let err = serve_all(
@@ -828,7 +888,7 @@ mod tests {
                 Input { sock: s1, label: "primary".into() },
                 Input { sock: s2, label: "second".into() },
             ],
-            Merger::new(MergeMode::Htp, Duration::from_secs(10), 1),
+            SharedMerger::new(Merger::new(MergeMode::Htp, Duration::from_secs(10), 1)),
             Interest::All,
             |_, _, _, _| {},
             |_, _, _| {},
@@ -851,7 +911,7 @@ mod tests {
         let merged2 = merged_log.clone();
         let pump = tokio::spawn(serve_all(
             vec![Input { sock: s1, label: "primary".into() }],
-            Merger::new(MergeMode::Ltp, Duration::from_secs(10), 1),
+            SharedMerger::new(Merger::new(MergeMode::Ltp, Duration::from_secs(10), 1)),
             Interest::only([0u16, 3].iter()),
             move |_idx, _label, _src, pkt| raw2.lock().unwrap().push(pkt.port_address),
             move |pa, data, _changed| merged2.lock().unwrap().push((pa, data.to_vec())),
@@ -881,8 +941,8 @@ mod tests {
         assert!(only.wants(4));
         assert!(!only.wants(1));
         assert!(!only.wants(32_767));
-        // An empty interest set merges nothing (a config with no lights never
-        // reaches `run`, but the type must not silently mean "everything").
+        // An empty set wants nothing: that is a bridge with no lights yet, as
+        // the Debian package installs it.
         assert!(!Interest::only(std::iter::empty()).wants(0));
     }
 
@@ -893,7 +953,7 @@ mod tests {
         let merged2 = merged_log.clone();
         let pump = tokio::spawn(serve_all(
             vec![Input { sock: s1, label: "primary".into() }],
-            Merger::new(MergeMode::Ltp, Duration::from_secs(10), 1),
+            SharedMerger::new(Merger::new(MergeMode::Ltp, Duration::from_secs(10), 1)),
             Interest::All,
             |_, _, _, _| {},
             move |_pa, data, _changed| merged2.lock().unwrap().push(data.to_vec()),

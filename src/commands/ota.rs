@@ -9,59 +9,21 @@
 //! Safety: `--check` never writes a firmware byte, the real flash needs
 //! `--confirm`, and the device validates an additive check-code before it
 //! commits — so a dropped block fails cleanly with the old firmware intact.
+//! That check-code says nothing about the model, so an image named for another
+//! one is refused first ([`super::image_name`]).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use btleplug::api::Characteristic;
-use btleplug::platform::Peripheral;
 use tracing::{info, warn};
 
-use crate::ble;
+use super::held;
+use super::image_name::model_gate;
+use crate::{ble, clock};
 use crate::config::parse_mac;
 use crate::protocol::queries;
-
-/// Parse a "MAJOR.MINOR.PATCH" version string into 3 bytes for the OTA header.
-pub fn parse_version_triplet(s: &str) -> Result<[u8; 3]> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 3 {
-        bail!("version must be MAJOR.MINOR.PATCH (e.g. 3.0.5), got {s:?}");
-    }
-    let mut v = [0u8; 3];
-    for (i, p) in parts.iter().enumerate() {
-        v[i] = p
-            .parse::<u8>()
-            .map_err(|_| anyhow::anyhow!("version component {p:?} is not a 0-255 number"))?;
-    }
-    Ok(v)
-}
-
-/// Derive the firmware version from a Neewer OTA filename, which embeds it as
-/// `V<maj>.<min>.<patch>` (e.g. `TL60-3_V3.0.5_20250908.bin`). Case-insensitive.
-/// Returns `None` if no such marker parses — the caller then requires an explicit
-/// `--version` (better than silently stamping a wrong default into the header).
-pub fn version_from_filename(name: &str) -> Option<[u8; 3]> {
-    let bytes = name.as_bytes();
-    for (i, &c) in bytes.iter().enumerate() {
-        if c != b'V' && c != b'v' {
-            continue;
-        }
-        // Candidate: digits '.' digits '.' digits immediately after the V. A
-        // trailing dot is trimmed so `…V1.2.3.bin` doesn't capture the extension
-        // separator as a fourth (empty) component.
-        let rest = &name[i + 1..];
-        let end = rest
-            .char_indices()
-            .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '.')
-            .map(|(j, _)| j)
-            .unwrap_or(rest.len());
-        if let Ok(v) = parse_version_triplet(rest[..end].trim_end_matches('.')) {
-            return Some(v);
-        }
-    }
-    None
-}
 
 /// Read the next inbound notify frame, or `None` on timeout.
 async fn ota_next_frame(stream: &mut ble::NotifyStream, timeout: Duration) -> Option<Vec<u8>> {
@@ -72,58 +34,134 @@ async fn ota_next_frame(stream: &mut ble::NotifyStream, timeout: Duration) -> Op
     }
 }
 
-/// Hold the live connection for `settle` and confirm it stays up, issuing a cheap
-/// GATT read each second. Returns an error if the link drops — the go/no-go gate
-/// before committing to a multi-minute firmware transfer over a marginal link.
+/// Hold the live connection for `settle` and confirm it stays up, writing a
+/// version query every `every`: the go/no-go gate before a multi-minute transfer.
+/// A lost link or a failed write is a no: the first failed write would end the
+/// transfer too.
 ///
-/// The connectivity check runs **at least once**, whatever `settle` is. As a
-/// plain `while start.elapsed() < settle` loop, a zero window ran the body zero
-/// times — `is_connected` was never called — and the function still announced
-/// "link held steady — OK to proceed". That is the one safety gate standing
-/// between a marginal link and a multi-minute firmware write, and it was
-/// reporting a check it had not performed. `--settle-secs` is separately capped
-/// below 1 at the CLI, so this is defence in depth for any other caller.
-///
-/// The elapsed time is now read from the clock rather than counted in ticks, so
-/// the number in the log is what actually happened.
+/// It checks at least once, however short `settle` is. Generic over the two
+/// calls, so it is testable without a light.
 async fn ota_link_precheck(
-    p: &Peripheral,
-    write: &Characteristic,
-    mac: [u8; 6],
     settle: Duration,
+    every: Duration,
+    mut connected: impl AsyncFnMut() -> bool,
+    mut query: impl AsyncFnMut() -> Result<()>,
 ) -> Result<()> {
-    let start = Instant::now();
+    let start = clock::now();
+    let held = || clock::now().saturating_duration_since(start);
     let mut checks = 0u32;
     loop {
-        if !ble::is_connected(p).await {
+        if !connected().await {
             bail!(
                 "link dropped after {:.1}s of the {:.0}s stability check — move the light \
                  (or the adapter) closer and retry; NOT flashing over a flaky link",
-                start.elapsed().as_secs_f32(),
+                held().as_secs_f32(),
                 settle.as_secs_f32()
             );
         }
-        // A non-mutating version read as a keepalive / liveness poke.
-        ble::write_command(p, write, &queries::version(mac)).await.ok();
+        query().await.with_context(|| {
+            format!(
+                "a write failed {:.1}s into the {:.0}s stability check; move the light (or the \
+                 adapter) closer and retry; NOT flashing over a flaky link",
+                held().as_secs_f32(),
+                settle.as_secs_f32()
+            )
+        })?;
         checks += 1;
-        if start.elapsed() >= settle {
+        if held() >= settle {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(every).await;
     }
     info!(
-        held_secs = start.elapsed().as_secs(),
+        held_secs = held().as_secs(),
         checks,
         "link held steady — OK to proceed"
     );
     Ok(())
 }
 
+/// How often the light may ask for one block again. A link that loses half of
+/// what is sent still gets every block through well within this.
+const MAX_RESENDS_PER_BLOCK: u32 = 20;
+/// How often the light may ask to start over from block 0.
+const MAX_RESTARTS: u32 = 3;
+
+/// How many resends a whole transfer may need: two per block, or 100 for a
+/// short image.
+fn max_resends(total_blocks: usize) -> u64 {
+    (2 * total_blocks as u64).max(100)
+}
+
+/// What to tell the user when the light has asked for too much.
+const GAVE_UP: &str = "giving up. Nothing was committed, so the old firmware is intact. The light \
+                       may need a power-cycle before it can be found again; then move it (or the \
+                       adapter) closer, or raise --chunk-delay-ms";
+
+/// The image is on its way.
+static TRANSFERRING: AtomicBool = AtomicBool::new(false);
+
+/// The command was interrupted: say where that leaves the light.
+pub fn interrupted() {
+    if TRANSFERRING.load(Ordering::Relaxed) {
+        warn!(
+            "stopped in the middle of the flash. Nothing was committed, so the old firmware is intact. The light may \
+             need a power-cycle before it can be found again"
+        );
+    }
+}
+
+/// Counts what the light asks to have sent again. The light drives the transfer,
+/// so without a limit one that never takes a block keeps it going for ever.
+#[derive(Debug, Default)]
+struct Retries {
+    /// Resends of the current block.
+    block: u32,
+    /// Resends since the transfer began.
+    total: u64,
+    restarts: u32,
+}
+
+impl Retries {
+    /// The light took the block.
+    fn accepted(&mut self) {
+        self.block = 0;
+    }
+
+    /// The light wants block `idx` again.
+    fn resend(&mut self, idx: i64, total_blocks: usize) -> Result<()> {
+        self.block += 1;
+        self.total += 1;
+        if self.block > MAX_RESENDS_PER_BLOCK {
+            bail!("the light asked for block {idx}/{total_blocks} again {} times; {GAVE_UP}", self.block);
+        }
+        if self.total > max_resends(total_blocks) {
+            bail!(
+                "the light has asked for a block again {} times and is only at block \
+                 {idx}/{total_blocks}; {GAVE_UP}",
+                self.total
+            );
+        }
+        Ok(())
+    }
+
+    /// The light wants the whole image again.
+    fn restart(&mut self) -> Result<()> {
+        self.block = 0;
+        self.restarts += 1;
+        if self.restarts > MAX_RESTARTS {
+            bail!("the light asked to start over {} times; {GAVE_UP}", self.restarts);
+        }
+        Ok(())
+    }
+}
+
 /// Flash a firmware image to a light over the custom `0x78` OTA block protocol.
 ///
 /// Safe by construction: `--check` only probes (never writes firmware), the real
-/// flash requires `--confirm`, and a link-stability precheck aborts before any
-/// firmware byte is sent if the connection will not hold. The device drives the
+/// flash requires `--confirm`, an image named for another model is refused
+/// (`--ignore-model` overrides that), and a link-stability precheck aborts before
+/// any firmware byte is sent if the connection will not hold. The device drives the
 /// whole transfer via `0x06` ACKs and validates an additive check-code before
 /// committing, so a dropped/garbled block fails cleanly (retryable), it does not
 /// brick — the device stays in its bootloader and can be re-flashed.
@@ -138,6 +176,7 @@ pub async fn ota(
     name: &str,
     confirm: bool,
     check_only: bool,
+    ignore_model: bool,
     settle_secs: u64,
     seconds: u64,
     chunk_delay_ms: u64,
@@ -152,12 +191,8 @@ pub async fn ota(
     if image.len() < 1024 {
         bail!("firmware image is only {} bytes — that is not a real image", image.len());
     }
-    // Build the header here, from the image, as the SINGLE source of truth for
-    // the two fields the device validates the whole flash against (`size` and
-    // the additive `check_code`). These used to be re-derived by hand into a
-    // struct literal further down while `Header::for_image` — which exists to do
-    // exactly this — went unused, so the numbers logged below and the numbers on
-    // the wire had two independent derivations.
+    // The light checks the whole flash against this header's `size` and
+    // `check_code`, so what is logged below is read back out of it.
     let header = ota::Header::for_image(&image, version, name);
     let size = header.size;
     let cc = header.check_code;
@@ -187,17 +222,15 @@ pub async fn ota(
     let peripheral = ble::find_by_mac(&adapter, mac, Duration::from_secs(seconds)).await?;
     let adv_name = ble::peripheral_name(&peripheral).await;
     let rssi = ble::rssi(&peripheral).await;
+    // Before connecting, so a refusal has nothing to release.
+    model_gate(file.file_name().and_then(|n| n.to_str()).unwrap_or_default(), &adv_name, ignore_model)?;
     info!(ble_name = %adv_name, ?rssi, "found; connecting");
-    let chars = ble::connect_and_verify(&peripheral).await?;
+    let chars = held::connect(&peripheral).await?;
     let write = chars.write.clone();
     // Everything from here holds the light, so it runs inside one block with a
-    // SINGLE exit that always releases it. `--check` and the missing-`--confirm`
-    // refusal each disconnected by hand, but every `?` between the connect and
-    // them — a light with no notify characteristic, a failed subscribe, the link
-    // precheck failing, the type-probe write failing — returned with the
-    // connection still open, so the fixture did not re-advertise until the OS
-    // reaped the process. `Ok(true)` = flashed, so the post-flash read-back below
-    // should run; `Ok(false)` = a clean stop without flashing (`--check`).
+    // single exit that always lets go of it. `Ok(true)` = flashed, so the
+    // post-flash read-back below should run; `Ok(false)` = a clean stop without
+    // flashing (`--check`).
     let res: Result<bool> = async {
         // Which write mode we get matters a lot on a marginal link: write-WITH-response
         // ATT-acks every fragment (dropped chunks surface as errors we can act on),
@@ -224,7 +257,13 @@ pub async fn ota(
 
         // 4. Link-stability precheck — the go/no-go gate for a marginal link.
         info!(secs = settle_secs, "checking link stability before flashing…");
-        ota_link_precheck(&peripheral, &write, mac_bytes, Duration::from_secs(settle_secs)).await?;
+        ota_link_precheck(
+            Duration::from_secs(settle_secs),
+            Duration::from_secs(1),
+            async || ble::is_connected(&peripheral).await,
+            async || ble::write_command(&peripheral, &write, &queries::version(mac_bytes)).await,
+        )
+        .await?;
 
         // The precheck's keepalive version reads elicit notify replies nothing has
         // consumed — up to ~settle_secs of them sit buffered in the stream. Drain
@@ -275,18 +314,22 @@ pub async fn ota(
             );
         }
 
-        // 6. Run the header + block transfer. The single release point below
-        //    covers every outcome — a failed flash must not leave a half-open
-        //    link that keeps the radio from re-advertising.
-        ota_transfer(
-            &peripheral, &write, &mut stream, &image, kind, chunk_delay, total_blocks, &header,
+        // 6. Run the header + block transfer.
+        TRANSFERRING.store(true, Ordering::Relaxed);
+        let transferred = ota_transfer(
+            async |frame: &[u8]| ble::write_ota_frame(&peripheral, &write, frame, chunk_delay).await,
+            &mut stream,
+            &image,
+            kind,
+            total_blocks,
+            &header,
         )
-        .await?;
-        Ok(true)
+        .await;
+        TRANSFERRING.store(false, Ordering::Relaxed);
+        transferred.map(|()| true)
     }
     .await;
-    // The one release point for the whole connected phase.
-    let _ = ble::disconnect(&peripheral).await;
+    held::let_go().await;
     if !res? {
         return Ok(()); // --check: probed only, nothing flashed.
     }
@@ -298,7 +341,7 @@ pub async fn ota(
     info!("waiting 12s for the light to reboot on the new firmware…");
     tokio::time::sleep(Duration::from_secs(12)).await;
     match ble::find_by_mac(&adapter, mac, Duration::from_secs(20)).await {
-        Ok(p2) => match ble::connect_and_verify(&p2).await {
+        Ok(p2) => match held::connect(&p2).await {
             Ok(c2) => {
                 if let Some(n2) = &c2.notify {
                     match ble::subscribe_notify(&p2, n2).await {
@@ -318,7 +361,7 @@ pub async fn ota(
                         }
                     }
                 }
-                let _ = ble::disconnect(&p2).await;
+                held::let_go().await;
             }
             Err(e) => warn!(error = %e, "reconnected scan found the light but verify failed"),
         },
@@ -333,14 +376,15 @@ pub async fn ota(
 /// not leave a half-open connection that stops the radio re-advertising).
 ///
 /// Returns `Ok(())` only when the device sends the `Done` ACK (image committed).
-#[allow(clippy::too_many_arguments)]
+/// What the device may ask to have sent again is limited, see [`Retries`].
+///
+/// Generic over `send`, which writes one whole frame, so the loop is testable
+/// against a scripted light.
 async fn ota_transfer(
-    peripheral: &Peripheral,
-    write: &Characteristic,
+    mut send: impl AsyncFnMut(&[u8]) -> Result<()>,
     stream: &mut ble::NotifyStream,
     image: &[u8],
     kind: crate::protocol::ota::BlockKind,
-    chunk_delay: Duration,
     total_blocks: usize,
     header: &crate::protocol::ota::Header,
 ) -> Result<()> {
@@ -356,11 +400,11 @@ async fn ota_transfer(
     let mut idx: i64 = -1; // block index; the first `Next` advances it to 0
     let mut started = false; // have we seen the first ACK yet?
     let mut header_attempts = 0u32;
-    let mut resends = 0u64; // diagnostic: total resend requests over the transfer
+    let mut retries = Retries::default();
     let mut last_pct = -1i32;
     let flash_start = Instant::now();
 
-    ble::write_ota_frame(peripheral, write, &header_frame, chunk_delay).await?;
+    send(&header_frame).await?;
 
     loop {
         let Some(frame) = ota_next_frame(stream, Duration::from_secs(12)).await else {
@@ -371,7 +415,7 @@ async fn ota_transfer(
                     bail!("device never acknowledged the OTA header after 5 attempts — aborting");
                 }
                 warn!(attempt = header_attempts, "no ACK for header; resending");
-                ble::write_ota_frame(peripheral, write, &header_frame, chunk_delay).await?;
+                send(&header_frame).await?;
                 continue;
             }
             bail!(
@@ -379,7 +423,7 @@ async fn ota_transfer(
                  (retry the flash; nothing was committed, the old firmware is intact)",
                 idx.max(0),
                 total_blocks,
-                resends
+                retries.total
             );
         };
 
@@ -395,15 +439,16 @@ async fn ota_transfer(
         match ack {
             ota::Ack::Next => {
                 idx += 1;
+                retries.accepted();
                 match ota::block_at(image, kind, idx as usize) {
                     Some(block) => {
                         let frame = ota::block_frame(kind, block, ota::HEADER_STD);
-                        ble::write_ota_frame(peripheral, write, &frame, chunk_delay).await?;
+                        send(&frame).await?;
                         let sent = (idx as usize) * kind.block_size() + block.len();
                         let pct = (sent as u64 * 100 / size as u64) as i32;
                         if pct >= last_pct + 2 || idx == 0 {
                             last_pct = pct;
-                            info!(pct, block = idx, total = total_blocks, resends, "flashing");
+                            info!(pct, block = idx, total = total_blocks, resends = retries.total, "flashing");
                         }
                     }
                     None => {
@@ -413,12 +458,12 @@ async fn ota_transfer(
                 }
             }
             ota::Ack::Resend => {
-                resends += 1;
                 if idx >= 0 {
+                    retries.resend(idx, total_blocks)?;
                     if let Some(block) = ota::block_at(image, kind, idx as usize) {
-                        warn!(block = idx, resends, "device requested resend");
+                        warn!(block = idx, resends = retries.total, "device requested resend");
                         let frame = ota::block_frame(kind, block, ota::HEADER_STD);
-                        ble::write_ota_frame(peripheral, write, &frame, chunk_delay).await?;
+                        send(&frame).await?;
                     }
                 } else {
                     // Resend before any block: the only thing sent so far is the
@@ -432,6 +477,7 @@ async fn ota_transfer(
                     // and op=2 Restart shows the protocol tolerates
                     // re-initialisation. Budgeted with the same counter as the
                     // header-timeout path so a rejecting device still aborts.
+                    retries.total += 1;
                     header_attempts += 1;
                     if header_attempts >= 5 {
                         bail!(
@@ -443,22 +489,23 @@ async fn ota_transfer(
                         attempt = header_attempts,
                         "device requested a resend before any block — resending the header"
                     );
-                    ble::write_ota_frame(peripheral, write, &header_frame, chunk_delay).await?;
+                    send(&header_frame).await?;
                 }
             }
             ota::Ack::Restart => {
-                warn!("device requested restart from block 0");
+                retries.restart()?;
+                warn!(restarts = retries.restarts, "device requested restart from block 0");
                 idx = 0;
                 if let Some(block) = ota::block_at(image, kind, 0) {
                     let frame = ota::block_frame(kind, block, ota::HEADER_STD);
-                    ble::write_ota_frame(peripheral, write, &frame, chunk_delay).await?;
+                    send(&frame).await?;
                     last_pct = -1;
                 }
             }
             ota::Ack::Done => {
                 info!(
                     elapsed_secs = %format!("{:.1}", flash_start.elapsed().as_secs_f32()),
-                    resends,
+                    resends = retries.total,
                     "OTA complete — device accepted the image and is committing/rebooting"
                 );
                 return Ok(());
@@ -481,29 +528,174 @@ async fn ota_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ota::{self, BlockKind};
+    use crate::protocol::with_checksum;
 
-    #[test]
-    fn version_triplet_parses_and_rejects() {
-        assert_eq!(parse_version_triplet("3.0.5").unwrap(), [3, 0, 5]);
-        assert_eq!(parse_version_triplet("10.20.30").unwrap(), [10, 20, 30]);
-        assert!(parse_version_triplet("3.0").is_err());
-        assert!(parse_version_triplet("3.0.5.1").is_err());
-        assert!(parse_version_triplet("3.0.x").is_err());
-        assert!(parse_version_triplet("3.0.999").is_err()); // >255
+    const NEXT: u8 = 0;
+    const RESEND: u8 = 1;
+    const RESTART: u8 = 2;
+    const DONE: u8 = 3;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_link_check_fails_when_the_link_drops_or_a_write_fails() {
+        let (settle, every) = (Duration::from_secs(20), Duration::from_secs(1));
+        let refused = async || -> Result<()> { bail!("Not Connected") };
+        let e = ota_link_precheck(settle, every, async || true, refused).await.unwrap_err();
+        let shown = format!("{e:#}");
+        assert!(shown.contains("a write failed") && shown.contains("Not Connected"), "{shown}");
+
+        // One failed write among good ones is enough: it would end the transfer.
+        let mut n = 0;
+        let third_fails = async || -> Result<()> {
+            n += 1;
+            if n == 3 {
+                bail!("Not Connected");
+            }
+            Ok(())
+        };
+        assert!(ota_link_precheck(settle, every, async || true, third_fails).await.is_err());
+
+        let e = ota_link_precheck(settle, every, async || false, async || Ok(())).await.unwrap_err();
+        assert!(format!("{e:#}").contains("link dropped"), "{e:#}");
+
+        // A good link passes, and is looked at even with no time to settle.
+        let mut looked = 0;
+        let link = async || {
+            looked += 1;
+            true
+        };
+        ota_link_precheck(Duration::ZERO, every, link, async || Ok(())).await.unwrap();
+        assert_eq!(looked, 1);
     }
 
-    #[test]
-    fn version_from_real_neewer_filenames() {
-        // The actual OTA-server naming scheme.
-        assert_eq!(version_from_filename("TL60-3_V3.0.5_20250908.bin"), Some([3, 0, 5]));
-        assert_eq!(version_from_filename("TL120-2_V2.0.5_20250905.bin"), Some([2, 0, 5]));
-        // Case-insensitive marker.
-        assert_eq!(version_from_filename("tube_v1.2.3.bin"), Some([1, 2, 3]));
-        // A lone V that isn't a version marker doesn't fool it (later marker wins).
-        assert_eq!(version_from_filename("Verbatim_V4.5.6.bin"), Some([4, 5, 6]));
-        // No marker → None (caller must require --version).
-        assert_eq!(version_from_filename("firmware.bin"), None);
-        assert_eq!(version_from_filename("TL60_20250908.bin"), None);
-        assert_eq!(version_from_filename("V3.0.bin"), None); // not a triplet
+    /// Run a transfer against a light that answers each frame with the ACK
+    /// `answer` picks, given everything sent so far. Returns every frame sent.
+    async fn flash(image: &[u8], mut answer: impl FnMut(&[Vec<u8>]) -> u8) -> (Result<()>, Vec<Vec<u8>>) {
+        let (acks, inbox) = futures::channel::mpsc::unbounded();
+        let mut stream: ble::NotifyStream = Box::pin(inbox);
+        let header = ota::Header::for_image(image, [1, 2, 3], "test");
+        let blocks = ota::block_count(image.len(), BlockKind::Std128);
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        let light = async |frame: &[u8]| {
+            sent.push(frame.to_vec());
+            if sent.len() > 2_000 {
+                bail!("the test light lost patience: the transfer never stops");
+            }
+            let value = with_checksum(vec![0x78, 0x06, 0x01, answer(&sent)]);
+            let _ = acks.unbounded_send(btleplug::api::ValueNotification { uuid: uuid::Uuid::nil(), value });
+            Ok(())
+        };
+        let res = ota_transfer(light, &mut stream, image, BlockKind::Std128, blocks, &header).await;
+        (res, sent)
+    }
+
+    /// An image of `blocks` blocks (the last one short), no two alike, and the
+    /// frames it takes: the header, then the blocks.
+    fn image(blocks: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let image: Vec<u8> = (0..blocks * 128 - 40).map(|i| (i / 128 + i % 7) as u8).collect();
+        let mut frames = vec![ota::Header::for_image(&image, [1, 2, 3], "test").frame()];
+        for data in image.chunks(128) {
+            let mut frame = vec![0x78, 0x97, data.len() as u8];
+            frame.extend_from_slice(data);
+            frames.push(with_checksum(frame));
+        }
+        (image, frames)
+    }
+
+    #[tokio::test]
+    async fn a_clean_transfer_sends_the_header_and_each_block_once() {
+        let (image, frames) = image(9);
+        let (res, sent) = flash(&image, |sent| if sent.len() == 10 { DONE } else { NEXT }).await;
+        res.unwrap();
+        assert_eq!(sent, frames);
+    }
+
+    #[tokio::test]
+    async fn a_resend_before_the_first_block_sends_the_header_again() {
+        let (image, mut frames) = image(3);
+        let (res, sent) = flash(&image, |sent| match sent.len() {
+            1 => RESEND,
+            5 => DONE,
+            _ => NEXT,
+        })
+        .await;
+        res.unwrap();
+        frames.insert(0, frames[0].clone());
+        assert_eq!(sent, frames);
+    }
+
+    #[tokio::test]
+    async fn a_poor_link_still_gets_through() {
+        // Every block asked for once more, and the first as often as is allowed.
+        let (image, frames) = image(60);
+        let mut left = 0;
+        let mut last = Vec::new();
+        let (res, sent) = flash(&image, |sent| {
+            let frame = sent.last().unwrap();
+            if *frame != last {
+                last = frame.clone();
+                left = match sent.len() {
+                    1 => 0,
+                    2 => MAX_RESENDS_PER_BLOCK,
+                    _ => 1,
+                };
+            }
+            if left > 0 {
+                left -= 1;
+                RESEND
+            } else if *frame == frames[60] {
+                DONE
+            } else {
+                NEXT
+            }
+        })
+        .await;
+        res.unwrap();
+        assert_eq!(sent.len(), 1 + 60 + 20 + 59);
+    }
+
+    #[tokio::test]
+    async fn a_light_that_never_takes_a_block_ends_the_transfer() {
+        let (image, frames) = image(9);
+        let (res, sent) = flash(&image, |sent| if sent.len() < 4 { NEXT } else { RESEND }).await;
+        let shown = format!("{:#}", res.unwrap_err());
+        assert!(shown.contains("asked for block 2/9 again 21 times"), "{shown}");
+        assert!(shown.contains("Nothing was committed"), "{shown}");
+        // The header, blocks 0 and 1, then block 2 and its 20 resends.
+        assert_eq!(sent.len(), 3 + 1 + 20);
+        assert_eq!(sent.last(), Some(&frames[3]));
+    }
+
+    #[tokio::test]
+    async fn resends_are_limited_over_the_whole_transfer_too() {
+        // Three more of every block: each stays well under its own limit.
+        let (image, _) = image(100);
+        let mut asked = 0;
+        let (res, _) = flash(&image, |sent| {
+            if sent.len() == 1 || asked == 3 {
+                asked = 0;
+                NEXT
+            } else {
+                asked += 1;
+                RESEND
+            }
+        })
+        .await;
+        let shown = format!("{:#}", res.unwrap_err());
+        assert!(shown.contains("a block again 201 times and is only at block 66/100"), "{shown}");
+        // A short image is not held to two per block.
+        assert_eq!(max_resends(3), 100);
+        assert_eq!(max_resends(1113), 2226);
+    }
+
+    #[tokio::test]
+    async fn a_light_that_keeps_starting_over_ends_the_transfer() {
+        let (image, frames) = image(4);
+        let (res, sent) = flash(&image, |sent| if sent.len() % 3 == 0 { RESTART } else { NEXT }).await;
+        let shown = format!("{:#}", res.unwrap_err());
+        assert!(shown.contains("start over 4 times"), "{shown}");
+        // Every start-over begins again at block 0.
+        assert_eq!(sent[3], frames[1]);
+        assert!(sent.len() < 20, "{} frames", sent.len());
     }
 }

@@ -6,12 +6,13 @@
 # Installs the package and checks the whole life cycle against the real
 # systemd and dpkg: the config created from the example, ControllerMode = le
 # added to bluetoothd's config (and taken out again, and an admin's own
-# setting left alone), the service enabled and started, the journal format, a
-# clean stop on SIGTERM, a configuration error that fails once instead of
-# restarting for ever, a crash that is restarted, an upgrade (to the second
-# package when given, else a reinstall) that keeps the admin's edited config
-# and respects a disabled unit, then remove and purge. Run by the release
-# workflow before anything is published.
+# setting, or their deletion of it, left alone), the service enabled and
+# started, the journal format, a clean stop on SIGTERM, a configuration error
+# that fails once instead of restarting for ever, a crash that is restarted, an
+# upgrade (to the second package when given, else a reinstall, and from older
+# versions) that keeps the admin's edited config and respects a disabled unit,
+# then remove and purge. Run by the release workflow before anything is
+# published.
 #
 # It purges the package at the end, so it refuses to run where neewer-bridge
 # is already installed. It needs no Bluetooth adapter: without one the service
@@ -61,6 +62,29 @@ bt_le_only() {
 }
 # The checksum of bluetoothd's config without this package's two lines.
 bt_sum_without_ours() { grep -vxF "$BT_MARK" "$BT_CONF" | grep -vx "ControllerMode = le" | md5sum; }
+bt_is_stock() { [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ]; }
+# What an admin does who wants classic Bluetooth back.
+bt_delete_ours() {
+    sed -i "/^$BT_MARK\$/,+1d" "$BT_CONF"
+    bt_is_stock || fail "test setup: could not take the package's lines out of $BT_CONF"
+}
+# Purge, back to where a first install starts from.
+start_over() {
+    apt-get purge -y -q "$UNIT" >/dev/null || fail "purge"
+    [ -e /var/lib/neewer-bridge ] && fail "/var/lib/neewer-bridge left after a purge"
+    bt_is_stock || fail "a purge did not put $BT_CONF back as it was"
+}
+# Install the package as if it were the older version $1. None of those kept
+# a record of having set ControllerMode.
+install_as() {
+    TREE=$(mktemp -d)
+    chmod 755 "$TREE" # apt reads the package as its own user
+    dpkg-deb -R "$DEB" "$TREE/neewer-bridge" || fail "unpacking $DEB"
+    sed -i "s/^Version: .*/Version: $1/" "$TREE/neewer-bridge/DEBIAN/control"
+    dpkg-deb -Znone -b "$TREE/neewer-bridge" "$TREE" >/dev/null || fail "repacking $DEB as $1"
+    apt_install "$TREE/neewer-bridge_$1_"*.deb || fail "installing $DEB as $1"
+    rm -rf "$TREE" /var/lib/neewer-bridge
+}
 
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ -d /run/systemd/system ] || fail "needs systemd as the init system"
@@ -215,6 +239,7 @@ ok "reinstalled after remove: enabled, active, config kept, ControllerMode = le 
 apt-get purge -y -q "$UNIT" >/dev/null || fail "purge"
 [ -e /etc/neewer-bridge ] && fail "/etc/neewer-bridge left after purge"
 [ -e /var/log/neewer-bridge ] && fail "/var/log/neewer-bridge left after purge"
+[ -e /var/lib/neewer-bridge ] && fail "/var/lib/neewer-bridge left after purge"
 [ -n "$(find /etc/systemd/system -name "$UNIT.service*" 2>/dev/null)" ] && fail "unit links left after purge"
 dpkg-query -W -f '${Status}' "$UNIT" 2>/dev/null | grep -q installed && fail "still known to dpkg"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "purge did not put $BT_CONF back as it was"
@@ -232,6 +257,126 @@ apt-get purge -y -q "$UNIT" >/dev/null || fail "purge after the admin's Controll
 sed -i '/^ControllerMode = dual$/d' "$BT_CONF"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "test teardown: $BT_CONF not back to stock"
 ok "an admin's own ControllerMode is left alone by install and purge"
+
+# An admin who deletes the package's two lines has opted out: no upgrade puts
+# them back, and neither does removing the package and installing it again. A
+# purge forgets it.
+apt_install "$DEB" || fail "installing before the opt-out"
+bt_delete_ours
+for n in first second; do
+    apt_install --reinstall "$UPGRADE" || fail "the $n upgrade after the opt-out"
+    bt_is_stock || fail "the $n upgrade put back the ControllerMode = le an admin had deleted"
+done
+apt-get remove -y -q "$UNIT" >/dev/null || fail "remove after the opt-out"
+apt_install "$UPGRADE" || fail "reinstalling after the opt-out"
+bt_is_stock || fail "a reinstall put back the ControllerMode = le an admin had deleted"
+start_over
+# (Purged by a version up to 1.11.2, the record stays behind. A first install
+# starts afresh all the same.)
+mkdir /var/lib/neewer-bridge
+touch /var/lib/neewer-bridge/controller-mode-done
+apt_install "$DEB" || fail "installing after the opt-out was purged"
+bt_le_only || fail "a purge did not forget that an admin had deleted ControllerMode = le"
+start_over
+ok "an admin's deletion of ControllerMode = le sticks, until a purge"
+
+# The same goes for commenting the setting out, or changing it in place. A
+# removal then takes out the package's comment and leaves the admin's line.
+for LINE in "#ControllerMode = le" "ControllerMode = dual"; do
+    apt_install "$DEB" || fail "installing before the change to '$LINE'"
+    sed -i "/^$BT_MARK\$/{n;s/.*/$LINE/}" "$BT_CONF"
+    ADMIN=$(md5sum < "$BT_CONF")
+    apt_install --reinstall "$UPGRADE" || fail "upgrading over '$LINE'"
+    [ "$(md5sum < "$BT_CONF")" = "$ADMIN" ] || fail "an upgrade changed an admin's '$LINE'"
+    apt-get remove -y -q "$UNIT" >/dev/null || fail "remove over '$LINE'"
+    grep -qxF "$BT_MARK" "$BT_CONF" && fail "remove left the package's comment above '$LINE'"
+    apt_install "$UPGRADE" || fail "reinstalling over '$LINE'"
+    grep -qxF "$BT_MARK" "$BT_CONF" && fail "a reinstall overruled an admin's '$LINE'"
+    grep -qxF "$LINE" "$BT_CONF" || fail "an admin's '$LINE' is gone"
+    sed -i "/^$LINE\$/d" "$BT_CONF"
+    start_over
+done
+ok "an admin's change of ControllerMode = le in place sticks too"
+
+# Nor does an upgrade step in when an admin deletes a setting of their own.
+sed -i '0,/^\[General\]$/s//&\nControllerMode = dual/' "$BT_CONF"
+apt_install "$DEB" || fail "installing over the ControllerMode an admin will delete"
+sed -i '/^ControllerMode = dual$/d' "$BT_CONF"
+apt_install --reinstall "$UPGRADE" || fail "upgrading after an admin deleted their own ControllerMode"
+bt_is_stock || fail "an upgrade set ControllerMode = le where an admin had deleted their own"
+start_over
+ok "nothing replaces a ControllerMode of their own that an admin deletes"
+
+# Upgrades from older versions: the ones before 1.11.0 never touched
+# bluetoothd's config...
+install_as 1.10.4-1
+bt_delete_ours
+apt_install --reinstall "$UPGRADE" || fail "upgrading from 1.10.4"
+bt_le_only || fail "upgrading from 1.10.4 did not set ControllerMode = le"
+start_over
+# ...and 1.11.0 to 1.11.2 did. Their lines can still be there...
+install_as 1.11.0-1
+apt_install --reinstall "$UPGRADE" || fail "upgrading from 1.11.0"
+bt_le_only || fail "upgrading from 1.11.0 set ControllerMode = le a second time, or lost it"
+bt_delete_ours
+apt_install --reinstall "$UPGRADE" || fail "the second upgrade after 1.11.0"
+bt_is_stock || fail "the second upgrade after 1.11.0 put back the ControllerMode = le an admin had deleted"
+start_over
+# ...or deleted by the admin...
+install_as 1.11.2-1
+bt_delete_ours
+for n in first second; do
+    apt_install --reinstall "$UPGRADE" || fail "the $n upgrade after 1.11.2"
+    bt_is_stock || fail "the $n upgrade after 1.11.2 put back the ControllerMode = le an admin had deleted"
+done
+start_over
+# ...or taken out again by removing the package.
+install_as 1.11.2-1
+apt-get remove -y -q "$UNIT" >/dev/null || fail "removing 1.11.2"
+apt_install --reinstall "$UPGRADE" || fail "installing over a removed 1.11.2"
+bt_le_only || fail "installing over a removed 1.11.2 did not set ControllerMode = le"
+start_over
+ok "upgrades from 1.10.4 and 1.11.0 to 1.11.2 set ControllerMode = le unless an admin deleted it"
+
+# A bluez upgrade can replace bluetoothd's config, and the package's lines go
+# with it (dpkg does it the way it is done here). That is not an admin deleting
+# them, so the next upgrade adds them to the new file. Deleted from there, they
+# stay out.
+apt_install "$DEB" || fail "installing before the bluez upgrade"
+grep -vxF "$BT_MARK" "$BT_CONF" | grep -vx "ControllerMode = le" > "$BT_CONF.dpkg-new"
+ln "$BT_CONF" "$BT_CONF.dpkg-old"
+mv "$BT_CONF.dpkg-new" "$BT_CONF"
+bt_is_stock || fail "test setup: $BT_CONF is not back to stock"
+apt_install --reinstall "$UPGRADE" || fail "upgrading after the bluez upgrade"
+bt_le_only || fail "ControllerMode = le was not set in the $BT_CONF of a bluez upgrade"
+bt_delete_ours
+apt_install --reinstall "$UPGRADE" || fail "upgrading after the bluez upgrade and the opt-out"
+bt_is_stock || fail "an old .dpkg-old put back the ControllerMode = le an admin had deleted"
+rm -f "$BT_CONF.dpkg-old"
+start_over
+ok "ControllerMode = le is set again after a bluez upgrade replaced $BT_CONF"
+
+# Without a main.conf, or with a symlink in its place, nothing is edited, and
+# the first upgrade to find a plain file there sets it. A removal does not
+# replace a symlink either; it says what to do by hand.
+mv "$BT_CONF" "$BT_CONF.moved"
+apt_install "$DEB" || fail "installing without a $BT_CONF"
+[ -e "$BT_CONF" ] && fail "the install created a $BT_CONF"
+ln -s "$BT_CONF.moved" "$BT_CONF"
+apt_install --reinstall "$UPGRADE" || fail "upgrading over a symlinked $BT_CONF"
+[ -L "$BT_CONF" ] || fail "the upgrade replaced a symlinked $BT_CONF"
+bt_is_stock || fail "the upgrade edited a symlinked $BT_CONF"
+mv "$BT_CONF.moved" "$BT_CONF"
+apt_install --reinstall "$UPGRADE" || fail "upgrading with $BT_CONF back in place"
+bt_le_only || fail "ControllerMode = le was not set once $BT_CONF was a plain file"
+mv "$BT_CONF" "$BT_CONF.moved"
+ln -s "$BT_CONF.moved" "$BT_CONF"
+SAID=$(apt-get remove -y -q "$UNIT" 2>&1) || fail "remove over a symlinked $BT_CONF"
+[ -L "$BT_CONF" ] || fail "remove replaced a symlinked $BT_CONF"
+echo "$SAID" | grep -q "by hand" || fail "remove said nothing about a symlinked $BT_CONF"
+mv "$BT_CONF.moved" "$BT_CONF"
+start_over
+ok "a missing or symlinked $BT_CONF is left as it is"
 
 # A config put in place BEFORE the first install (moving an existing setup
 # over) is adopted as it is, never replaced by the example. It also turns on
@@ -252,6 +397,7 @@ done
 apt-get purge -y -q "$UNIT" >/dev/null || fail "final purge"
 [ -e /etc/neewer-bridge ] && fail "/etc/neewer-bridge left after the final purge"
 [ -e /var/log/neewer-bridge ] && fail "/var/log/neewer-bridge left after the final purge"
+[ -e /var/lib/neewer-bridge ] && fail "/var/lib/neewer-bridge left after the final purge"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "the final purge did not put $BT_CONF back as it was"
 ok "a pre-placed config is adopted, not replaced; its file log is in /var/log/neewer-bridge"
 

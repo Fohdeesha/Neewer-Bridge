@@ -223,12 +223,7 @@ fn make_filter(level: &str, verbosity: u8) -> EnvFilter {
 /// without building a subscriber.
 ///
 /// `-v` **raises** verbosity and must never lower a sink below what the config
-/// asked for. It used to replace the level outright, so a sink configured
-/// `file_level = "trace"` was silently demoted to `debug` the moment anyone
-/// passed `-v` — the flag documented as "increase verbosity" *removed* records
-/// from the file, and `-v` on a `trace` console lost every trace line (the
-/// dropped-non-ArtDmx-datagram trace, for one). Now the floor `-v` imposes is
-/// combined with the configured level by taking the more verbose of the two.
+/// asked for, so the more verbose of the two counts.
 fn filter_directive(level: &str, verbosity: u8) -> String {
     // No `-v`: the config alone decides (unchanged — including handing an
     // unrecognised name straight to EnvFilter, which ignores bad directives).
@@ -282,6 +277,51 @@ fn build_file_writer(
     Ok(tracing_appender::non_blocking(rotate))
 }
 
+/// An error with everything behind it, on one line: D-Bus puts line breaks into
+/// some of its messages.
+pub fn one_line(e: &anyhow::Error) -> String {
+    format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which repeats of a recurring message to log: the first of each kind, then
+/// one an hour, saying how many were left out. For trouble that can last days
+/// (a light that is off, one that keeps dropping), where a line for every
+/// attempt buries the lines that matter.
+#[derive(Debug, Default)]
+pub struct Repeats {
+    /// By kind: when it was last logged, and how many since went unlogged.
+    seen: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+impl Repeats {
+    pub const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+    /// More kinds than any real trouble has; a text that varies every time
+    /// must not grow this for ever.
+    const MAX_KINDS: usize = 32;
+
+    /// Whether to log this one, and if so how many of its kind were not.
+    pub fn due(&mut self, kind: &str, now: std::time::Instant) -> Option<u64> {
+        if let Some((at, unlogged)) = self.seen.get_mut(kind) {
+            if now.saturating_duration_since(*at) < Self::EVERY {
+                *unlogged += 1;
+                return None;
+            }
+            *at = now;
+            return Some(std::mem::take(unlogged));
+        }
+        if self.seen.len() >= Self::MAX_KINDS {
+            self.seen.clear();
+        }
+        self.seen.insert(kind.to_string(), (now, 0));
+        Some(0)
+    }
+
+    /// The trouble is over: the next one is news again.
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,9 +336,7 @@ mod tests {
         // -v raises a quieter sink to debug...
         assert_eq!(filter_directive("info", 1), "warn,neewer_bridge=debug");
         assert_eq!(filter_directive("error", 1), "warn,neewer_bridge=debug");
-        // ...but must NOT demote one already above it. This is the bug: a
-        // `file_level = "trace"` sink used to drop to debug on -v, so the flag
-        // meant to add detail silently removed records.
+        // ...but must NOT demote one already above it.
         assert_eq!(filter_directive("trace", 1), "warn,neewer_bridge=trace");
         assert_eq!(filter_directive("debug", 1), "warn,neewer_bridge=debug");
 
@@ -353,5 +391,36 @@ mod tests {
         for bad in ["", "8", "8:", ":5", "a:5", "8:5:6", " 8:5"] {
             assert_eq!(parse_journal_stream(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_error_takes_one_line() {
+        let e = anyhow::anyhow!("Method \"WriteValue\" doesn't exist\n").context("writing 78 81\r\n");
+        assert_eq!(one_line(&e), "writing 78 81 : Method \"WriteValue\" doesn't exist");
+    }
+
+    #[test]
+    fn a_recurring_message_is_logged_first_and_then_hourly() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = Repeats::default();
+        assert_eq!(r.due("no answer", at(0)), Some(0));
+        // Two kinds taking turns stay quiet, each on its own hour.
+        assert_eq!(r.due("dropped", at(10)), Some(0));
+        for s in (20..3600).step_by(20) {
+            assert_eq!(r.due("no answer", at(s)), None, "at {s} s");
+            assert_eq!(r.due("dropped", at(s + 5)), None, "at {s} s");
+        }
+        assert_eq!(r.due("no answer", at(3600)), Some(179), "and how many were left out");
+        assert_eq!(r.due("no answer", at(3620)), None);
+        // Over, then back: news again.
+        r.clear();
+        assert_eq!(r.due("no answer", at(3640)), Some(0));
+        // A text that is never the same twice does not pile up.
+        for n in 0..10_000 {
+            r.due(&format!("error {n}"), at(4000));
+        }
+        assert!(r.seen.len() <= Repeats::MAX_KINDS);
     }
 }

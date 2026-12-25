@@ -1,10 +1,11 @@
-//! BLE layer (btleplug). Milestone 1-2 scope: discover Neewer lights, confirm
-//! the peripheral address is the real MAC, connect, verify the Neewer GATT
-//! profile, and send commands. The per-light actor + connection-health logic
-//! (`light.rs`) is built on top of these primitives.
+//! The BLE layer, on btleplug: finding adapters and lights, connecting, reading
+//! and writing. The per-light logic (`light.rs`) is built on these.
 //!
-//! Everything here logs verbosely (commands are logged as hex) so that bring-up
-//! on real hardware is debuggable.
+//! Every call the platform might never answer has a time limit here. On Linux
+//! the ones BlueZ is known to leave unanswered go out on a D-Bus connection of
+//! their own: each unanswered call keeps one of its connection's 128 reply
+//! slots until that connection closes, and on btleplug's shared session that
+//! ends with the bus refusing everything.
 
 use anyhow::{bail, Context, Result};
 use btleplug::api::{BDAddr, CharPropFlags, Central, Characteristic, Manager as _, Peripheral as _, WriteType};
@@ -29,13 +30,9 @@ pub struct Found {
 
 /// Whether a discovered peripheral's address is the MAC we're looking for.
 ///
-/// Compares the six raw address bytes, which is both separator/case-proof and —
-/// crucially — **free**. `Peripheral::address()` returns a field the adapter's
-/// own device listing already populated, whereas `Peripheral::properties()` is a
-/// D-Bus round trip *per device* on BlueZ (`session.get_device_info`). The
-/// per-MAC lookups below poll repeatedly over every discovered device, so they
-/// must filter on this before asking anything for its properties — see
-/// [`find_scanned`].
+/// The address is part of the listing, so this costs nothing. A peripheral's
+/// properties are a D-Bus round trip each on BlueZ, so the lookups below, which
+/// poll over every device in range, ask only the one that matches here.
 fn addr_matches(address: BDAddr, target: [u8; 6]) -> bool {
     address.into_inner() == target
 }
@@ -53,8 +50,7 @@ pub fn is_neewer_name(name: &str) -> bool {
         || n.starts_with("sl")
 }
 
-/// The Neewer GATT UUIDs, parsed once. They used to be re-parsed inside the
-/// characteristic-lookup closures, i.e. once per characteristic examined.
+/// The Neewer GATT UUIDs, parsed once.
 static WRITE_UUID: LazyLock<Uuid> =
     LazyLock::new(|| Uuid::parse_str(uuids::WRITE_CHAR).expect("valid write char uuid"));
 static NOTIFY_UUID: LazyLock<Uuid> =
@@ -62,68 +58,78 @@ static NOTIFY_UUID: LazyLock<Uuid> =
 static SERVICE_UUID: LazyLock<Uuid> =
     LazyLock::new(|| Uuid::parse_str(uuids::SERVICE).expect("valid service uuid"));
 
-/// Acquire a BLE adapter by `[ble] adapter` selector:
-///
-/// - `"default"` → first adapter,
-/// - a number (`"0"`, `"1"`) → that adapter index (see `adapters` command),
-/// - any other string → case-insensitive substring match on the OS info string.
-///
-/// On a miss it logs the available adapters and falls back to the first.
-/// One-shot: builds a fresh platform session each call, which is right for the
-/// tool commands. The bridge holds a [`BleStack`] instead, so a restart does not
-/// open a new session unless the old one is known to be unusable.
+/// Acquire a BLE adapter by its `[ble] adapter` selector (see [`choose`]), on a
+/// session of its own. For the tool commands; the bridge holds a [`BleStack`].
 pub async fn acquire_adapter(selector: &str) -> Result<Adapter> {
-    let manager = Manager::new().await.context("creating BLE manager")?;
-    select_adapter(&manager, selector).await
+    BleStack::new().adapter(selector).await
 }
 
-/// The bridge's handle on the platform BLE session, kept across in-process
-/// restarts.
+/// The bridge's handle on the platform BLE session.
 ///
-/// On BlueZ a `Manager` is a D-Bus connection whose reader task btleplug
-/// detaches, so a `Manager` that is dropped still keeps its connection open for
-/// the life of the process. Creating one per restart would leak a connection
-/// each time — and the system bus caps connections per user (256 by default),
-/// so a bridge retrying an absent adapter every few minutes would talk itself
-/// out of the bus within days. So the session is created once and reused;
-/// [`BleStack::rebuild`] discards it only when it is known to be unusable (a
-/// poisoned connection — see [`stack_verdict`]), where a fresh one is the fix.
-///
-/// Discarding one did leak its connection all the same: on 2026-12-09 the
-/// bridge held 33 of them after a week of the D-Bus trips that unanswered
-/// connects caused (see [`connect_and_verify`]). So on Linux the session's own
-/// socket is noted when it is opened, and shut when the session is replaced
-/// (see `session_socket`): the bus then drops the connection, and with it any
-/// replies it was still owed.
+/// On BlueZ a session is a D-Bus connection that btleplug never closes, even
+/// after the session is dropped, and the system bus allows a user 256 of them.
+/// So on Linux the session's own socket is noted when it opens, and shut when
+/// the session is replaced ([`BleStack::rebuild`]): the bus then drops the
+/// connection, and any replies still owed on it.
 pub struct BleStack {
     manager: Option<Manager>,
     socket: Option<SessionSocket>,
+    /// The adapter in use, as (selector, address). It may come back under
+    /// another name: a USB dongle the kernel resets does.
+    chosen: Option<(String, [u8; 6])>,
 }
 
 impl BleStack {
     pub fn new() -> Self {
-        Self { manager: None, socket: None }
+        Self { manager: None, socket: None, chosen: None }
     }
 
     /// Open the session if there is none.
-    async fn ensure(&mut self) -> Result<&Manager> {
+    async fn ensure(&mut self) -> Result<Manager> {
         if self.manager.is_none() {
             let (manager, socket) = open_session().await?;
             self.manager = Some(manager);
             self.socket = socket;
         }
-        Ok(self.manager.as_ref().expect("just created"))
+        Ok(self.manager.clone().expect("just created"))
     }
 
-    /// Select the adapter (see [`acquire_adapter`]) on the shared session,
-    /// creating the session on first use or after a [`BleStack::rebuild`].
+    /// The adapter `selector` names (see [`choose`]), on this session, opened if
+    /// needed. An adapter this process already chose for the same selector is
+    /// recognised by its address and kept, whatever it is called now.
     pub async fn adapter(&mut self, selector: &str) -> Result<Adapter> {
         let manager = self.ensure().await?;
-        select_adapter(manager, selector).await
+        let mut listed = list(&manager).await?;
+        let known = self.chosen.as_ref().filter(|(s, _)| s == selector).map(|(_, address)| *address);
+        let pick = known
+            .and_then(|address| listed.iter().position(|l| l.address == Some(address)))
+            .or_else(|| choose(selector, &listed));
+        let Some(index) = pick else {
+            let present: Vec<String> = listed.iter().map(ListedAdapter::describe).collect();
+            return Err(NoAdapter::Unmatched { selector: selector.into(), present }.into());
+        };
+        info!(index, adapter = %listed[index].describe(), of = listed.len(), "using BLE adapter");
+        let ListedAdapter { adapter, address, .. } = listed.swap_remove(index);
+        if let Some(address) = address {
+            self.chosen = Some((selector.into(), address));
+        }
+        Ok(adapter)
     }
 
-    /// Discard the session so the next [`BleStack::adapter`] opens a new one,
-    /// and close its bus connection where it is known (Linux).
+    /// Whether [`BleStack::adapter`] would find one now.
+    pub async fn has_adapter(&mut self, selector: &str) -> Result<bool> {
+        let manager = self.ensure().await?;
+        let listed = match list(&manager).await {
+            Ok(listed) => listed,
+            Err(NoAdapter::Unlisted(e)) => return Err(NoAdapter::Unlisted(e).into()),
+            Err(_) => return Ok(false),
+        };
+        let known = self.chosen.as_ref().filter(|(s, _)| s == selector).map(|(_, address)| *address);
+        Ok(known.is_some_and(|a| listed.iter().any(|l| l.address == Some(a))) || choose(selector, &listed).is_some())
+    }
+
+    /// Discard the session, so the next use opens a new one, and close its bus
+    /// connection where it is known (Linux).
     pub fn rebuild(&mut self) {
         self.manager = None;
         if let Some(socket) = self.socket.take() {
@@ -131,18 +137,9 @@ impl BleStack {
         }
     }
 
-    /// The shared session, once [`BleStack::adapter`] has opened it — a clone,
-    /// which shares the session rather than opening another.
+    /// The session, once opened: a clone, which shares it.
     pub fn manager(&self) -> Option<Manager> {
         self.manager.clone()
-    }
-
-    /// How many adapters the platform lists right now, on the shared session
-    /// (opened if needed). The supervisor polls this while it waits for an
-    /// adapter to come back.
-    pub async fn adapter_count(&mut self) -> Result<usize> {
-        let manager = self.ensure().await?;
-        Ok(manager.adapters().await.context("listing BLE adapters")?.len())
     }
 }
 
@@ -154,10 +151,9 @@ type SessionSocket = session_socket::Sock;
 struct SessionSocket;
 
 /// Open a platform session, noting which bus socket it uses (Linux): the one
-/// socket to the system bus that appeared while it opened. Anything else (none,
-/// or two because another connection opened at the same moment) leaves it
-/// unknown, and that session's connection is simply not closed when replaced,
-/// as before 1.11.2.
+/// socket to the system bus that appeared while it opened. If that is not
+/// exactly one, it stays unknown, and is not closed when the session is
+/// replaced.
 async fn open_session() -> Result<(Manager, Option<SessionSocket>)> {
     #[cfg(target_os = "linux")]
     {
@@ -314,31 +310,36 @@ mod session_socket {
     }
 }
 
-/// No Bluetooth adapter can be used right now: the platform lists none, or it
-/// cannot be asked at all (on Linux, bluetoothd not running). A type of its own
-/// so the bridge's supervisor can tell "wait for an adapter to appear" from a
-/// crash it should back off from — see [`is_no_adapter`].
+/// No Bluetooth adapter can be used right now. A type of its own so the bridge
+/// can tell "wait for one to appear" from a crash (see [`is_no_adapter`]).
 #[derive(Debug)]
 pub enum NoAdapter {
     /// The platform lists no adapter.
     None,
-    /// The adapter list could not be read.
+    /// The configured one is not among those listed.
+    Unmatched { selector: String, present: Vec<String> },
+    /// The adapter list could not be read (on Linux, bluetoothd not running).
     Unlisted(btleplug::Error),
 }
 
 impl std::fmt::Display for NoAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            NoAdapter::None => "no Bluetooth adapter found — is Bluetooth enabled?",
-            NoAdapter::Unlisted(_) => "listing BLE adapters",
-        })
+        match self {
+            NoAdapter::None => f.write_str("no Bluetooth adapter found — is Bluetooth enabled?"),
+            NoAdapter::Unmatched { selector, present } => write!(
+                f,
+                "no Bluetooth adapter matches `adapter = \"{selector}\"`; present: {}",
+                present.join(", ")
+            ),
+            NoAdapter::Unlisted(_) => f.write_str("listing BLE adapters"),
+        }
     }
 }
 
 impl std::error::Error for NoAdapter {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            NoAdapter::None => None,
+            NoAdapter::None | NoAdapter::Unmatched { .. } => None,
             NoAdapter::Unlisted(e) => Some(e),
         }
     }
@@ -355,56 +356,83 @@ impl Default for BleStack {
     }
 }
 
-/// The selector logic behind [`acquire_adapter`], on an existing session.
-async fn select_adapter(manager: &Manager, selector: &str) -> Result<Adapter> {
-    let adapters = manager.adapters().await.map_err(NoAdapter::Unlisted)?;
-    let count = adapters.len();
-    debug!(adapters = count, "enumerated BLE adapters");
-    if count == 0 {
-        return Err(NoAdapter::None.into());
-    }
-
-    // Resolve the per-adapter info strings up front (used for index/substring
-    // matching and for the diagnostic listing).
-    let mut infos = Vec::with_capacity(count);
-    for a in &adapters {
-        infos.push(a.adapter_info().await.unwrap_or_else(|_| "<unknown>".into()));
-    }
-
-    if selector != "default" {
-        // 1) Numeric selector => adapter index (as printed by `adapters` / on a
-        //    mismatch). Lets users pick deterministically when info strings clash.
-        if let Ok(idx) = selector.parse::<usize>() {
-            if let Some(a) = adapters.get(idx) {
-                info!(index = idx, adapter = %infos[idx], "selected BLE adapter (by index)");
-                return Ok(a.clone());
-            }
-            warn!(selector, count, "adapter index out of range; falling back to first");
-        } else {
-            // 2) Otherwise, case-insensitive substring match on the info string.
-            let needle = selector.to_lowercase();
-            for (i, a) in adapters.iter().enumerate() {
-                if infos[i].to_lowercase().contains(&needle) {
-                    info!(index = i, adapter = %infos[i], "selected BLE adapter (by name)");
-                    return Ok(a.clone());
-                }
-            }
-            warn!(selector, "no adapter matched selector; falling back to first");
-        }
-        // Help the user fix their config: show what IS available.
-        for (i, info) in infos.iter().enumerate() {
-            warn!(index = i, adapter = %info, "available adapter");
-        }
-    }
-
-    let adapter = adapters.into_iter().next().unwrap();
-    info!(index = 0usize, adapter = %infos[0], total = count, "using BLE adapter");
-    Ok(adapter)
+/// One adapter the platform lists.
+struct ListedAdapter<A = Adapter> {
+    adapter: A,
+    /// The platform's text for it, `hci0 (usb:v1D6Bp0246d0552)` on BlueZ.
+    info: String,
+    /// Its Bluetooth address, where the platform tells (Linux).
+    address: Option<[u8; 6]>,
 }
 
-/// The platform's own id for an adapter — `hci0` on BlueZ — out of the info
-/// string [`acquire_adapter`] logs (`hci0 (usb:v1D6Bp0246d0552)`). Needed by
-/// the stale-link recovery (`recovery.rs`) to address the adapter directly.
+impl<A> ListedAdapter<A> {
+    fn describe(&self) -> String {
+        match self.address {
+            Some(address) => format!("{} {}", self.info, crate::config::format_mac(address)),
+            None => self.info.clone(),
+        }
+    }
+}
+
+/// Every adapter, in a fixed order: by number (`hci0`, `hci1`, `hci10`). The
+/// platform library lists them in random order on Linux.
+async fn list(manager: &Manager) -> std::result::Result<Vec<ListedAdapter>, NoAdapter> {
+    let adapters = manager.adapters().await.map_err(NoAdapter::Unlisted)?;
+    let mut listed = Vec::with_capacity(adapters.len());
+    for adapter in adapters {
+        let info = adapter.adapter_info().await.unwrap_or_else(|_| "<unknown>".into());
+        let index = crate::hci::hci_index(&adapter_id_from_info(&info));
+        let address = index.and_then(crate::hci::adapter_address);
+        listed.push(ListedAdapter { adapter, info, address });
+    }
+    if listed.is_empty() {
+        return Err(NoAdapter::None);
+    }
+    in_order(&mut listed);
+    Ok(listed)
+}
+
+fn in_order<A>(listed: &mut [ListedAdapter<A>]) {
+    listed.sort_by_cached_key(|l| {
+        let id = adapter_id_from_info(&l.info);
+        (crate::hci::hci_index(&id).unwrap_or(u16::MAX), id)
+    });
+}
+
+/// Which adapter `[ble] adapter` means. Pure.
+///
+/// - `default`: the first,
+/// - a number: that position in the list (see the `adapters` command),
+/// - an address (`E8:EA:6A:BD:EB:52`): that very adapter, the only name that
+///   cannot change (Linux),
+/// - anything else: its id (`hci1`), or failing that, part of its text.
+///
+/// `None` if nothing matches. Never a guess: with a built-in radio and a dongle
+/// a wrong one looks like broken lights.
+fn choose<A>(selector: &str, listed: &[ListedAdapter<A>]) -> Option<usize> {
+    let selector = selector.trim();
+    if selector.eq_ignore_ascii_case("default") {
+        return (!listed.is_empty()).then_some(0);
+    }
+    if selector.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-') {
+        if let Ok(address) = parse_mac(selector) {
+            return listed.iter().position(|l| l.address == Some(address));
+        }
+    }
+    if let Ok(index) = selector.parse::<usize>() {
+        return (index < listed.len()).then_some(index);
+    }
+    let wanted = selector.to_lowercase();
+    let by_id = listed.iter().position(|l| adapter_id_from_info(&l.info).eq_ignore_ascii_case(&wanted));
+    // Part of `hci10` is no `hci1`.
+    if by_id.is_some() || crate::hci::hci_index(&wanted).is_some() {
+        return by_id;
+    }
+    listed.iter().position(|l| l.info.to_lowercase().contains(&wanted))
+}
+
+/// The platform's own id for an adapter (`hci0` on BlueZ), out of its info text
+/// (`hci0 (usb:v1D6Bp0246d0552)`).
 pub fn adapter_id_from_info(info: &str) -> String {
     info.split_whitespace().next().unwrap_or_default().to_string()
 }
@@ -419,17 +447,11 @@ pub async fn adapter_id(adapter: &Adapter) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Adapter presence — is the adapter the bridge is using still there at all?
+// Adapter presence: is the adapter the bridge is using still there at all?
 //
-// On 2026-10-14 the rig's USB dongle stopped answering a scan command, the
-// kernel reset it, and it came back as `hci1`. The bridge kept addressing the
-// vanished `hci0` for 12 h 40 min: every scan failed, every light sat "not
-// discovered", and the stack watchdog never fired, because the peripheral
-// listing each missing light polls still SUCCEEDS against a vanished adapter —
-// on BlueZ it is one listing of every object bluetoothd holds, filtered by
-// adapter path, so a gone adapter is just an empty list. Nothing that goes
-// through the old handle can notice; asking the platform whether the adapter
-// is still listed can.
+// A USB dongle the kernel resets can come back under another name. The old
+// handle does not show it: the listing each missing light polls still succeeds,
+// it is just empty. So the platform is asked whether it still lists the adapter.
 // ---------------------------------------------------------------------------
 
 /// How long the adapter the bridge is using may be missing before the bridge
@@ -547,15 +569,13 @@ impl GoneTracker {
 }
 
 // ---------------------------------------------------------------------------
-// Stack health — is the platform BLE session usable at all?
+// Stack health: is the platform BLE session usable at all?
 //
-// Four days of a dark fleet taught the lesson this exists for: every BLE call
-// from the bridge's D-Bus connection can be refused, permanently, while the
-// process stays up and every actor keeps retrying (see recovery.rs for how the
-// connection got that way). Per-light retries can never notice that, because
-// each one only sees its own failure. So the shared primitives below report
-// every outcome here, and the bridge's watchdog turns "nothing has worked for
-// a long time" (or the exact poisoned-connection error) into a restart.
+// The bus can come to refuse every call on the session's connection, for good.
+// A light's own retries cannot tell: each sees only its own failure. So the
+// calls every light shares report how they went here, and the bridge's watchdog
+// replaces the session when nothing has worked for a long time, or at once when
+// the bus says why.
 // ---------------------------------------------------------------------------
 
 /// "Not set" sentinel for the millisecond timestamps below.
@@ -693,16 +713,15 @@ pub fn discovery_starts() -> u64 {
     DISCOVERY_STARTS.load(Ordering::Relaxed)
 }
 
-/// Enumerate BLE adapters with their index + OS info string (for `adapters` CLI
-/// and so users know what to put in `[ble] adapter`).
+/// The adapters with their position and text, for the `adapters` command and so
+/// users know what to put in `[ble] adapter`.
 pub async fn list_adapters() -> Result<Vec<(usize, String)>> {
     let manager = Manager::new().await.context("creating BLE manager")?;
-    let adapters = manager.adapters().await.context("listing BLE adapters")?;
-    let mut out = Vec::with_capacity(adapters.len());
-    for (i, a) in adapters.iter().enumerate() {
-        out.push((i, a.adapter_info().await.unwrap_or_else(|_| "<unknown>".into())));
+    match list(&manager).await {
+        Ok(listed) => Ok(listed.iter().map(ListedAdapter::describe).enumerate().collect()),
+        Err(NoAdapter::None) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
     }
-    Ok(out)
 }
 
 /// Scan for `secs` seconds and return everything seen (Neewer or not). Sorted by
@@ -713,10 +732,7 @@ pub async fn scan(adapter: &Adapter, secs: u64) -> Result<Vec<Found>> {
         .await
         .context("start_scan failed (check Bluetooth permissions / adapter power)")?;
     tokio::time::sleep(Duration::from_secs(secs)).await;
-    // Stop the scan we started before propagating a listing error. A plain `?`
-    // here leaked a running scan on this path — the identical bug that was fixed
-    // in `find_by_mac` below, for the reason recorded there: a scan left running
-    // is exactly the adapter load the bridge's scan coordinator exists to avoid.
+    // The scan is stopped before an error of the listing is passed on.
     let listed = adapter.peripherals().await.context("listing peripherals");
     let _ = discovery::stop(adapter).await;
     let peripherals = listed?;
@@ -756,11 +772,6 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
 
     let start = Instant::now();
     loop {
-        // Stop the scan we started before propagating a listing error - the
-        // plain `?` here used to leak a running scan on this path (the other
-        // two exits below stop it). Tool commands exit soon after, but a
-        // scan left running is exactly the adapter load the bridge's scan
-        // coordinator exists to prevent.
         let peripherals = match adapter.peripherals().await.context("listing peripherals") {
             Ok(list) => list,
             Err(e) => {
@@ -769,14 +780,11 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
             }
         };
         for p in peripherals {
-            // Address first (a free field read); only the match pays for a
-            // properties() call, which on BlueZ is a D-Bus round trip.
             if !addr_matches(p.address(), target_bytes) {
                 continue;
             }
-            // Read the name while the scan is still up, as the old code did —
-            // BlueZ reaps discovered device objects some time after discovery
-            // stops, and there is no reason to race it for a log field.
+            // Before the scan is stopped: BlueZ drops what it found some time
+            // after that.
             let name = peripheral_name(&p).await;
             let _ = discovery::stop(adapter).await;
             info!(mac = %target, %name, "found light");
@@ -790,18 +798,10 @@ pub async fn find_by_mac(adapter: &Adapter, target_mac: &str, timeout: Duration)
     }
 }
 
-/// Start a discovery scan.
-///
-/// In the bridge this is driven ONLY by the [`crate::scan`] coordinator, which
-/// runs it in duty-cycled bursts while at least one light is disconnected and
-/// stops it entirely once the fleet is connected. Do NOT reintroduce an
-/// always-on scan: a continuous scan alongside active connections starves the
-/// radio on cheap USB controllers (the RTL8761BU test rig logged kernel
-/// `LE Set Scan Enable` timeouts until this became on-demand). Light actors find
-/// their peripheral among whatever the current burst has discovered
-/// ([`find_scanned`]).
-///
-/// On Linux the scan looks for LE devices only; see [`discovery`].
+/// Start a discovery scan. In the bridge only the coordinator does
+/// ([`crate::scan`]), in bursts and only while a light needs it: a scan
+/// competes with the connections for the radio, and a permanent one chokes a
+/// cheap USB controller.
 pub async fn start_scan(adapter: &Adapter) -> Result<()> {
     let started = discovery::start(adapter)
         .await
@@ -812,30 +812,34 @@ pub async fn start_scan(adapter: &Adapter) -> Result<()> {
     observed(started)
 }
 
-/// Stop the shared scan. Used by the [`crate::scan`] coordinator's duty cycle so
-/// the adapter isn't scanning while every light is already connected.
+/// Stop the scan [`start_scan`] started.
 pub async fn stop_scan(adapter: &Adapter) -> Result<()> {
     observed(discovery::stop(adapter).await.context("stop_scan failed"))
 }
 
+/// How long ending the scan may hold up a shutdown.
+const END_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// End any scan this process started, when the bridge stops or restarts: a
+/// burst that was cut off would otherwise run on until the next one.
+pub async fn end_scan(adapter: &Adapter) {
+    if tokio::time::timeout(END_SCAN_TIMEOUT, discovery::stop(adapter)).await.is_err() {
+        debug!("the platform did not stop the discovery scan in time");
+        drop(discovery::hang_up());
+    }
+}
+
 /// Starting and stopping discovery.
 ///
-/// btleplug's BlueZ backend always asks for `Transport = auto`, which on a
-/// dual-mode adapter is interleaved discovery: an LE scan plus a classic
-/// Bluetooth inquiry. Every Neewer light is LE only, so the inquiry finds
-/// nothing, and it is how the fleet lost its scanning on 2026-11-15: the
-/// controller refused an inquiry cancel while the kernel still had an inquiry
-/// marked running (Linux forgives that refusal only when it has not), and the
-/// kernel's discovery state stuck at "stopping" for 16 days. While that state
-/// holds, the kernel runs no background scan, so no light that drops can
-/// reconnect.
+/// btleplug asks BlueZ for `Transport = auto`, which on a dual-mode adapter
+/// also runs a classic Bluetooth inquiry. The lights are LE only, so it finds
+/// nothing, and an inquiry the controller refuses to cancel leaves the
+/// kernel's discovery stuck: no light that drops can reconnect after that. So
+/// on Linux discovery is started here, with `Transport = le`.
 ///
-/// So on Linux discovery is started here instead, with `Transport = le`, over a
-/// D-Bus connection of the bridge's own. BlueZ ties a discovery to the
-/// connection that asked for it (only that connection may stop it), so the
-/// connection is kept for the life of the process and replaced only when it
-/// stops working. Discovered devices land in BlueZ's object tree as before,
-/// where btleplug's listing finds them.
+/// BlueZ ties a discovery to the D-Bus connection that asked for it, so one is
+/// kept for this, and replaced only when it stops working. What is found shows
+/// up in btleplug's listing as usual.
 #[cfg(target_os = "linux")]
 mod discovery {
     use std::sync::Mutex;
@@ -847,16 +851,14 @@ mod discovery {
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::blocking::{Connection, Proxy};
 
-    /// Each call normally answers within milliseconds. Shorter than the 30 s
-    /// btleplug allows, so a hung daemon is noticed by the same deadline as
-    /// before.
+    /// Each call normally answers within milliseconds.
     const CALL_TIMEOUT: Duration = Duration::from_secs(10);
     const ADAPTER: &str = "org.bluez.Adapter1";
 
     static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 
     /// The filter every scan uses: LE devices only, every advertisement
-    /// reported (the default btleplug used too).
+    /// reported.
     pub(super) fn le_filter() -> PropMap {
         let mut filter = PropMap::new();
         filter.insert("Transport".into(), Variant(Box::new("le".to_string())));
@@ -924,8 +926,7 @@ mod discovery {
 
     pub async fn start(adapter: &Adapter) -> Result<()> {
         on_adapter(adapter, |proxy| {
-            // BlueZ refuses to start discovery on an adapter that is off;
-            // btleplug powered it on first, and so does this.
+            // BlueZ refuses to start discovery on an adapter that is off.
             proxy.set(ADAPTER, "Powered", true)?;
             proxy.method_call::<(), _, _, _>(ADAPTER, "SetDiscoveryFilter", (le_filter(),))?;
             proxy.method_call::<(), _, _, _>(ADAPTER, "StartDiscovery", ())
@@ -934,7 +935,22 @@ mod discovery {
     }
 
     pub async fn stop(adapter: &Adapter) -> Result<()> {
-        on_adapter(adapter, |proxy| proxy.method_call::<(), _, _, _>(ADAPTER, "StopDiscovery", ())).await
+        let stopped = on_adapter(adapter, |proxy| proxy.method_call::<(), _, _, _>(ADAPTER, "StopDiscovery", ())).await;
+        if stopped.is_err() {
+            // Before anybody starts a scan on the next one.
+            let _ = hang_up().await;
+        }
+        stopped
+    }
+
+    /// Close the connection. BlueZ ends a discovery when the client that asked
+    /// for it leaves the bus, so this works when nothing else does; a scan left
+    /// running would go on for as long as the bridge does. It is done when the
+    /// call still out on it, if there is one, has ended.
+    pub fn hang_up() -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_blocking(|| {
+            CONNECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        })
     }
 }
 
@@ -953,24 +969,19 @@ mod discovery {
     pub async fn stop(adapter: &Adapter) -> Result<()> {
         Ok(adapter.stop_scan().await?)
     }
+
+    /// Nothing to close.
+    pub fn hang_up() -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async {})
+    }
 }
 
 /// Look for a peripheral with `target_mac` among those already discovered by the
 /// coordinated scan. Returns `(peripheral, ble_name, rssi)` or `None` if not
 /// seen yet.
 ///
-/// Every disconnected light polls this every couple of seconds, so it matches on
-/// the cached address ([`addr_matches`]) and asks only the ONE matching
-/// peripheral for its properties. Asking every device instead cost a D-Bus round
-/// trip per device per poll on BlueZ — with a fleet down in a busy RF
-/// environment that is hundreds of round trips every two seconds, on the exact
-/// adapter the duty-cycled scan exists to keep unloaded.
-///
-/// The RSSI is captured HERE, at discovery time, because it is advertisement
-/// RSSI: BlueZ clears the property the moment the device connects, so reading it
-/// after connect (as the actor used to) yields `None` almost every time now that
-/// scanning is on-demand. The discovery-time value is the freshest signal
-/// measurement we will ever have for this session.
+/// The RSSI is read here because it is that of the light's advertising: BlueZ
+/// clears it once the light connects.
 pub async fn find_scanned(
     adapter: &Adapter,
     target_mac: &str,
@@ -982,11 +993,8 @@ pub async fn find_scanned(
         if !addr_matches(p.address(), target) {
             continue;
         }
-        // Unreadable properties are no reason to discard a peripheral already
-        // matched by MAC — that used to make the light invisible and the actor
-        // wait forever. An empty name is handled by the caller (it falls back to
-        // the configured name for `driver = "auto"` resolution) and the RSSI is
-        // diagnostics only.
+        // Unreadable properties do not make it another light: the caller can do
+        // without a name, and the RSSI is only for the log.
         let (name, rssi) = match p.properties().await {
             Ok(Some(props)) => (props.local_name.unwrap_or_default(), props.rssi),
             _ => (String::new(), None),
@@ -998,10 +1006,8 @@ pub async fn find_scanned(
 
 /// Find any readable characteristic for use as a non-mutating liveness probe
 /// (the connection check in `light.rs`). On Windows that is usually Generic
-/// Access's Device Name. On BlueZ it is `None` for every fixture we have: BlueZ
-/// keeps Generic Access to itself and does not export it, and everything else
-/// these lights expose is write or notify only (checked on all four present
-/// lights, 2026-11-03).
+/// Access's Device Name. On BlueZ, which keeps that one to itself, the lights
+/// known so far have none.
 pub fn find_readable_char(p: &Peripheral) -> Option<Characteristic> {
     p.characteristics()
         .into_iter()
@@ -1014,17 +1020,50 @@ pub async fn probe_read(p: &Peripheral, c: &Characteristic, timeout: Duration) -
     matches!(tokio::time::timeout(timeout, p.read(c)).await, Ok(Ok(_)))
 }
 
-/// Whether btleplug currently believes the peripheral is connected. An error
-/// (platform unreachable, device object gone) counts as "not connected".
-pub async fn is_connected(p: &Peripheral) -> bool {
-    p.is_connected().await.unwrap_or(false)
+/// What the platform says about a light's connection.
+#[derive(Debug)]
+pub enum LinkState {
+    Up,
+    /// Not connected, or the platform no longer knows the light at all.
+    Down,
+    /// It gave no answer.
+    Unknown(anyhow::Error),
 }
 
-/// [`is_connected`] with the error kept: callers that must tell "the platform
-/// says no" from "the platform cannot answer" (the stale-record check in
-/// `light.rs`) need the difference.
-pub async fn connected_state(p: &Peripheral) -> Result<bool> {
-    p.is_connected().await.context("reading the connection state")
+pub async fn link_state(p: &Peripheral) -> LinkState {
+    match p.is_connected().await.context("reading the connection state") {
+        Ok(up) => {
+            note_ok();
+            if up { LinkState::Up } else { LinkState::Down }
+        }
+        Err(e) if is_silence(&e) => {
+            // A light parked on a stale record asks nothing else, so this may
+            // be all there is to tell that the session is dead.
+            note_error(&e);
+            LinkState::Unknown(e)
+        }
+        Err(_) => LinkState::Down,
+    }
+}
+
+/// [`link_state`] for callers that only want to know whether it is up.
+pub async fn is_connected(p: &Peripheral) -> bool {
+    matches!(link_state(p).await, LinkState::Up)
+}
+
+/// Whether an error means the platform never answered, rather than answered
+/// with an error (as BlueZ does for a light whose record it has deleted). Pure.
+pub fn is_silence(e: &anyhow::Error) -> bool {
+    /// What the D-Bus libraries say when no answer comes, or the bus is gone.
+    const TEXTS: [&str; 6] = [
+        "Timeout waiting for reply",
+        "Did not receive a reply",
+        "Error.NoReply",
+        "Error.Timeout",
+        "disconnected from D-Bus",
+        "Failed to send message",
+    ];
+    is_bus_poisoned(e) || e.chain().any(|cause| TEXTS.iter().any(|text| cause.to_string().contains(text)))
 }
 
 /// The characteristics needed to talk to a Neewer light.
@@ -1033,88 +1072,178 @@ pub struct NeewerChars {
     pub notify: Option<Characteristic>,
 }
 
-/// Upper bound on one `connect()` attempt. Generous: marginal fixtures have been
-/// observed taking ~21 s to connect on BlueZ, and BlueZ's own supervision usually
-/// errors out around 25–40 s — this only fires if the platform call *hangs*
-/// (e.g. a stuck D-Bus operation), which would otherwise stall the light's actor
-/// forever while it holds a discovery-scan guard.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
-/// Upper bound on service discovery after a successful connect.
+/// How long a light gets to answer a connect. Weak ones have taken 21 s.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connected light gets to list its services. The platform library
+/// allows 5 s on Linux and then hangs up on a link that works.
 pub const DISCOVER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long BlueZ's `Connect` may go unanswered before the attempt counts as
-/// failed: what bluez-async allowed before 1.11.2, so a light that cannot
-/// connect is retried at the same pace.
-#[cfg(target_os = "linux")]
-const CONNECT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Why a light could not be connected.
+#[derive(Debug)]
+pub struct ConnectError {
+    /// What went wrong, without anything that varies from one attempt to the
+    /// next, so repeats can be recognised.
+    pub what: String,
+    /// How long the link was up, if it came up at all.
+    pub up_for: Option<Duration>,
+    /// Whether the light was reached: then the adapter works, and resetting it
+    /// would not help. That a link came up does not say so. A controller
+    /// reports one as soon as it has asked for it, and takes it back in well
+    /// under a second if nobody answers; and one that carries nothing stays up
+    /// until we give up on it.
+    pub reached: bool,
+}
 
-/// `connect()` bounded by [`CONNECT_TIMEOUT`] (skipped if already connected).
-async fn connect_bounded(p: &Peripheral) -> Result<()> {
-    if p.is_connected().await.unwrap_or(false) {
-        return Ok(());
-    }
-    debug!("connecting…");
-    match tokio::time::timeout(CONNECT_TIMEOUT, platform_connect(p)).await {
-        Ok(Ok(())) => {
-            // A completed connect proves the session works (a FAILED one proves
-            // nothing about the session — that is usually the light or the RF).
-            note_ok();
-            Ok(())
-        }
-        Ok(Err(e)) => Err(e.context("connect failed")),
-        Err(_) => bail!("connect timed out after {CONNECT_TIMEOUT:?} (hung platform BLE call)"),
+impl ConnectError {
+    fn new(what: impl Into<String>) -> Self {
+        Self { what: what.into(), up_for: None, reached: false }
     }
 }
 
-/// Bring the link up.
-///
-/// On BlueZ, `Connect` goes out on a D-Bus connection of its own first
-/// ([`device_call`]). bluetoothd sometimes never answers a `Connect` that fails
-/// (the weak TL21C, 2026-12): each such call kept one of the 128 reply slots of
-/// the bridge's whole session for good, and every 3 to 10 hours the bus
-/// refused the session outright (`pending replies … reached`, 31 times in a
-/// week, 126–130 unanswered connects between every two). Closing the private
-/// connection returns its slot instead. Once the link is up, btleplug's own
-/// connect gets its answer at once (BlueZ answers `Connect` on a connected
-/// device straight away) and waits for service discovery as it always did.
-#[cfg(target_os = "linux")]
-async fn platform_connect(p: &Peripheral) -> Result<()> {
-    let path = device_call::object_path(&p.id().to_string())?;
-    match device_call::call(path, "Connect", CONNECT_CALL_TIMEOUT).await {
-        device_call::Reply::Done => {}
-        device_call::Reply::Refused(e) => return Err(e),
-        device_call::Reply::NoAnswer => {
-            bail!("Timeout waiting for reply (no answer from bluetoothd within {CONNECT_CALL_TIMEOUT:?})")
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.what)?;
+        match self.up_for {
+            Some(t) => write!(f, " (the link was up for {:.1} s)", t.as_secs_f32()),
+            None => Ok(()),
         }
     }
-    // Lost again already: say so rather than have btleplug start a second
-    // attempt on the shared session, which is exactly the call that leaks.
-    if !p.is_connected().await.unwrap_or(false) {
-        bail!("the link dropped as soon as it came up");
+}
+
+impl std::error::Error for ConnectError {}
+
+/// A link that lasts this long is one the light has answered on.
+#[cfg(any(target_os = "linux", test))]
+const LINK_CONFIRMED: Duration = Duration::from_secs(1);
+
+/// How an attempt to bring a link up went, step by step. Pure: fed what BlueZ
+/// says, in order, it decides when the attempt is over. Everything BlueZ may
+/// leave out has a way to end it: a `Connect` that is never answered, one that
+/// is answered with success although there is no link (BlueZ does that when the
+/// kernel drops the attempt), a link that comes up and drops, and a light whose
+/// record BlueZ deletes meanwhile, after which no answer can come.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct Attempt {
+    started: Instant,
+    up_at: Option<Instant>,
+    /// `Connect` was answered with success. Only `Connected` makes that a link.
+    answered: bool,
+    resolved: bool,
+}
+
+/// Something BlueZ said during an [`Attempt`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Said {
+    /// The answer to `Connect`.
+    Answered(std::result::Result<(), String>),
+    Connected(bool),
+    ServicesResolved(bool),
+    /// Its record of the light is gone.
+    Forgotten,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Attempt {
+    fn new(now: Instant) -> Self {
+        Self { started: now, up_at: None, answered: false, resolved: false }
     }
-    p.connect().await.map_err(anyhow::Error::from)
+
+    /// When to give up if nothing more is said.
+    fn deadline(&self) -> Instant {
+        match self.up_at {
+            Some(up) => up + DISCOVER_TIMEOUT,
+            None => self.started + CONNECT_TIMEOUT,
+        }
+    }
+
+    /// `Some` once the attempt is over.
+    fn hear(&mut self, said: Said, now: Instant) -> Option<std::result::Result<(), ConnectError>> {
+        let refused = match said {
+            Said::Connected(true) => {
+                self.up_at.get_or_insert(now);
+                None
+            }
+            Said::Answered(Ok(())) => {
+                self.answered = true;
+                None
+            }
+            Said::ServicesResolved(resolved) => {
+                self.resolved = resolved;
+                None
+            }
+            Said::Connected(false) if self.up_at.is_some() => Some(String::new()),
+            Said::Connected(false) => self.answered.then(|| "BlueZ reported success without a link".into()),
+            Said::Answered(Err(words)) => Some(words),
+            Said::Forgotten => Some("BlueZ deleted its record of the light while connecting".into()),
+        };
+        match (self.up_at, refused) {
+            (Some(_), None) if self.resolved => Some(Ok(())),
+            (_, None) => None,
+            (None, Some(words)) => Some(Err(ConnectError::new(format!("connect failed: {words}")))),
+            (Some(up), Some(_)) => {
+                let up_for = now.saturating_duration_since(up);
+                let what = "the link came up and dropped again".into();
+                Some(Err(ConnectError { what, up_for: Some(up_for), reached: up_for >= LINK_CONFIRMED }))
+            }
+        }
+    }
+
+    /// The attempt ran out of time.
+    fn timed_out(&self, now: Instant) -> ConnectError {
+        match self.up_at {
+            Some(up) => ConnectError {
+                what: format!("the light did not list its services within {} s", DISCOVER_TIMEOUT.as_secs()),
+                up_for: Some(now.saturating_duration_since(up)),
+                reached: false,
+            },
+            None => ConnectError::new(format!(
+                "connect failed: no answer from bluetoothd within {} s",
+                CONNECT_TIMEOUT.as_secs()
+            )),
+        }
+    }
+}
+
+/// Bring the link up and wait until the light's services are known.
+#[cfg(target_os = "linux")]
+async fn link_up(p: &Peripheral) -> std::result::Result<(), ConnectError> {
+    let path = device_call::object_path(&p.id().to_string()).map_err(|e| ConnectError::new(format!("{e:#}")))?;
+    tokio::task::spawn_blocking(move || device_call::link_up(&path))
+        .await
+        .unwrap_or_else(|e| Err(ConnectError::new(format!("connect task: {e}"))))
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn platform_connect(p: &Peripheral) -> Result<()> {
-    Ok(p.connect().await?)
+async fn link_up(p: &Peripheral) -> std::result::Result<(), ConnectError> {
+    match tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(15), p.connect()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ConnectError::new(format!("connect failed: {e:#}"))),
+        Err(_) => Err(ConnectError::new("connect failed: the platform gave no answer")),
+    }
 }
 
-/// `Device1` calls that bluetoothd may never answer, each made on a D-Bus
-/// connection of its own, opened for the call and closed after it.
-///
-/// dbus-daemon keeps a slot for every method call that is still owed a reply,
-/// 128 per connection, and on the system bus it never gives one up by itself.
-/// A call left unanswered on the bridge's shared session therefore cost that
-/// session a slot for good; made here, it costs a connection that is closed a
-/// moment later, which frees the slot. The recovery steps (`recovery.rs`) and
-/// the discovery calls already worked this way.
+/// `Device1` calls that bluetoothd may never answer, each on a D-Bus connection
+/// of its own that is closed after it (see the module docs).
 #[cfg(target_os = "linux")]
 mod device_call {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, bail, Result};
+    use dbus::arg::{PropMap, RefArg};
     use dbus::blocking::Connection;
+    use dbus::channel::{BusType, Channel};
+    use dbus::message::MessageType;
+    use dbus::Message;
+
+    use super::{Attempt, ConnectError, Said};
+
+    const DEVICE: &str = "org.bluez.Device1";
+    const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+    /// After this long with nothing said, ask how things stand: a bluetoothd
+    /// that was restarted meanwhile has nothing to announce.
+    const ASK_AGAIN: Duration = Duration::from_secs(5);
 
     /// How a call ended.
     #[derive(Debug)]
@@ -1124,6 +1253,92 @@ mod device_call {
         Refused(anyhow::Error),
         /// No answer in the time allowed.
         NoAnswer,
+    }
+
+    /// [`super::link_up`], blocking: `Connect` on the device at `path`, then
+    /// whatever BlueZ says about it until the attempt is over.
+    pub fn link_up(path: &str) -> std::result::Result<(), ConnectError> {
+        let failed = |e: String| ConnectError::new(format!("connect failed: {e}"));
+        let bus = Channel::get_private(BusType::System).map_err(|e| failed(format!("connecting to the system D-Bus: {e}")))?;
+        for rule in [
+            format!("type='signal',sender='org.bluez',interface='{PROPERTIES}',member='PropertiesChanged',path='{path}'"),
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'".into(),
+        ] {
+            let add = Message::new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch")
+                .map_err(failed)?
+                .append1(rule);
+            bus.send_with_reply_and_block(add, Duration::from_secs(10)).map_err(|e| failed(e.to_string()))?;
+        }
+        let call = |iface: &str, method: &str| Message::new_method_call("org.bluez", path, iface, method).map_err(failed);
+        let send = |msg: Message| bus.send(msg).map_err(|()| failed("the D-Bus connection closed".into()));
+        let mut attempt = Attempt::new(Instant::now());
+        let connect = send(call(DEVICE, "Connect")?)?;
+        // BlueZ announces only changes, so ask: now, for where things stand
+        // already, and again whenever that may have been missed.
+        let ask = || send(call(PROPERTIES, "GetAll")?.append1(DEVICE));
+        let mut state = ask()?;
+        loop {
+            let now = Instant::now();
+            let left = attempt.deadline().saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(attempt.timed_out(now));
+            }
+            let Some(msg) = bus.blocking_pop_message(left.min(ASK_AGAIN)).map_err(|e| failed(e.to_string()))? else {
+                state = ask()?;
+                continue;
+            };
+            for said in heard(msg, path, connect, state) {
+                if said == Said::Answered(Ok(())) {
+                    state = ask()?;
+                }
+                if let Some(over) = attempt.hear(said, Instant::now()) {
+                    return over;
+                }
+            }
+        }
+    }
+
+    /// What one message says about the device at `path`; `connect` and `state`
+    /// are the serials of the `Connect` and of the last question about it.
+    pub(super) fn heard(mut msg: Message, path: &str, connect: u32, state: u32) -> Vec<Said> {
+        match msg.msg_type() {
+            MessageType::MethodReturn | MessageType::Error if msg.get_reply_serial() == Some(connect) => {
+                vec![Said::Answered(msg.as_result().map(|_| ()).map_err(|e| words(&e)))]
+            }
+            // Nobody knows the device any more.
+            MessageType::Error if msg.get_reply_serial() == Some(state) => vec![Said::Forgotten],
+            MessageType::MethodReturn if msg.get_reply_serial() == Some(state) => {
+                msg.read1::<PropMap>().map(|props| changes(&props)).unwrap_or_default()
+            }
+            MessageType::Signal if msg.member().is_some_and(|m| &*m == "PropertiesChanged") => {
+                if msg.path().is_none_or(|p| &*p != path) {
+                    return Vec::new();
+                }
+                match msg.read2::<&str, PropMap>() {
+                    Ok((DEVICE, props)) => changes(&props),
+                    _ => Vec::new(),
+                }
+            }
+            MessageType::Signal if msg.member().is_some_and(|m| &*m == "InterfacesRemoved") => {
+                match msg.read2::<dbus::Path, Vec<&str>>() {
+                    Ok((gone, ifaces)) if &*gone == path && ifaces.contains(&DEVICE) => vec![Said::Forgotten],
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The two properties an attempt is judged by, the link first.
+    fn changes(props: &PropMap) -> Vec<Said> {
+        let flag = |name: &str| props.get(name).and_then(|v| v.0.as_i64()).map(|v| v != 0);
+        let connected = flag("Connected").map(Said::Connected);
+        connected.into_iter().chain(flag("ServicesResolved").map(Said::ServicesResolved)).collect()
+    }
+
+    /// BlueZ's own words for an error (`le-connection-abort-by-local`).
+    fn words(e: &dbus::Error) -> String {
+        e.message().or(e.name()).unwrap_or("D-Bus call failed").to_string()
     }
 
     /// The device's object path, from btleplug's id for it on BlueZ
@@ -1156,12 +1371,10 @@ mod device_call {
                 Err(e) => return Reply::Refused(anyhow!("connecting to the system D-Bus: {e}")),
             };
             let proxy = conn.with_proxy("org.bluez", path.as_str(), timeout);
-            match proxy.method_call::<(), _, _, _>("org.bluez.Device1", method, ()) {
+            match proxy.method_call::<(), _, _, _>(DEVICE, method, ()) {
                 Ok(()) => Reply::Done,
                 Err(e) if no_answer(e.name()) => Reply::NoAnswer,
-                // BlueZ's own words, as btleplug showed them before 1.11.2
-                // (`le-connection-abort-by-local`).
-                Err(e) => Reply::Refused(anyhow!("{}", e.message().or(e.name()).unwrap_or("D-Bus call failed"))),
+                Err(e) => Reply::Refused(anyhow!("{}", words(&e))),
             }
             // `conn` closes here, and the bus forgets any reply still owed on it.
         })
@@ -1170,57 +1383,59 @@ mod device_call {
     }
 }
 
-/// `discover_services()` bounded by [`DISCOVER_TIMEOUT`].
-async fn discover_bounded(p: &Peripheral) -> Result<()> {
+/// Connect, wait for the light's services and read them.
+async fn connect_and_discover(p: &Peripheral) -> std::result::Result<(), ConnectError> {
+    link_up(p).await?;
+    // A completed connect proves the session works. A failed one proves nothing
+    // about it: that is usually the light.
+    note_ok();
+    let up_at = Instant::now();
+    let failed = |what: String| ConnectError { what, up_for: Some(up_at.elapsed()), reached: true };
     match tokio::time::timeout(DISCOVER_TIMEOUT, p.discover_services()).await {
-        Ok(res) => res.context("service discovery failed"),
-        Err(_) => bail!("service discovery timed out after {DISCOVER_TIMEOUT:?}"),
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(failed(format!("reading the light's services failed: {e:#}"))),
+        Err(_) => Err(failed(format!("reading the light's services took over {} s", DISCOVER_TIMEOUT.as_secs()))),
     }
 }
 
 /// Connect, discover services, and locate the Neewer write/notify
-/// characteristics. Fails clearly if this isn't a Neewer light. Both platform
-/// calls are time-bounded so a hung BLE stack can never stall a light's actor
-/// indefinitely (it fails, backs off, and retries like any other error).
-pub async fn connect_and_verify(p: &Peripheral) -> Result<NeewerChars> {
-    connect_bounded(p).await?;
-    debug!("connected; discovering services");
-    discover_bounded(p).await?;
-
+/// characteristics. Fails clearly if this isn't a Neewer light. Every platform
+/// call in it is time-bounded.
+pub async fn connect_and_verify(p: &Peripheral) -> std::result::Result<NeewerChars, ConnectError> {
+    connect_and_discover(p).await?;
     let chars = p.characteristics();
     debug!(count = chars.len(), "discovered characteristics");
     for c in &chars {
         debug!(uuid = %c.uuid, props = ?c.properties, "  characteristic");
     }
-
-    let write = chars
-        .iter()
-        .find(|c| c.uuid == *WRITE_UUID)
-        .cloned()
-        .context("Neewer write characteristic (69400002-…) not found — not a Neewer light?")?;
-    let notify = chars.iter().find(|c| c.uuid == *NOTIFY_UUID).cloned();
+    let find = |uuid: Uuid| chars.iter().find(|c| c.uuid == uuid).cloned();
+    let Some(write) = find(*WRITE_UUID) else {
+        return Err(ConnectError {
+            what: "Neewer write characteristic (69400002-…) not found — not a Neewer light?".into(),
+            up_for: None,
+            reached: true,
+        });
+    };
+    let notify = find(*NOTIFY_UUID);
     if notify.is_none() {
         warn!("Neewer notify characteristic (69400003-…) not found; continuing without notifications");
     }
     Ok(NeewerChars { write, notify })
 }
 
-/// Upper bound on one GATT write. A write normally completes in milliseconds
-/// (write-without-response returns once the platform has queued it). On Linux
-/// bluez-async already gives up on every D-Bus call after 30 s; WinRT has no
-/// limit at all, so a write it never completed would freeze that light's actor
-/// for good: no flush, no probe, no reconnect. Every other platform call here
-/// is bounded too (connect, service discovery, disconnect, the probe read).
-pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on one GATT write, read or subscribe. They normally complete in
+/// milliseconds. WinRT has no limit of its own, so one it never completed would
+/// freeze that light's actor for good: no flush, no probe, no reconnect.
+pub const GATT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Await a platform write, giving up after `limit`. Generic over the future, so
-/// the bound is testable without a peripheral.
-async fn write_bounded<F, E>(write: F, limit: Duration) -> Result<()>
+/// Await a platform GATT call, giving up after `limit`. Generic over the
+/// future, so the bound is testable without a peripheral.
+async fn bounded<F, T, E>(call: F, limit: Duration) -> Result<T>
 where
-    F: std::future::Future<Output = std::result::Result<(), E>>,
+    F: std::future::Future<Output = std::result::Result<T, E>>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    match tokio::time::timeout(limit, write).await {
+    match tokio::time::timeout(limit, call).await {
         Ok(res) => res.map_err(anyhow::Error::from),
         Err(_) => bail!("not completed within {limit:?} (hung platform BLE call)"),
     }
@@ -1229,7 +1444,7 @@ where
 /// Write a command, choosing write-without-response when the characteristic
 /// supports it (low latency, matching the real-time lighting path) and falling
 /// back to write-with-response otherwise. Logs the exact bytes. Bounded by
-/// [`WRITE_TIMEOUT`].
+/// [`GATT_TIMEOUT`].
 pub async fn write_command(p: &Peripheral, write: &Characteristic, data: &[u8]) -> Result<()> {
     let wt = if write.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
         WriteType::WithoutResponse
@@ -1237,7 +1452,7 @@ pub async fn write_command(p: &Peripheral, write: &Characteristic, data: &[u8]) 
         WriteType::WithResponse
     };
     debug!(bytes = %hexstr(data), ?wt, "BLE write");
-    write_bounded(p.write(write, data, wt), WRITE_TIMEOUT)
+    bounded(p.write(write, data, wt), GATT_TIMEOUT)
         .await
         .with_context(|| format!("writing command {}", hexstr(data)))?;
     WRITES_ACCEPTED.fetch_add(1, Ordering::Relaxed);
@@ -1270,7 +1485,7 @@ pub async fn write_command_chunked(p: &Peripheral, write: &Characteristic, data:
     debug!(bytes = %hexstr(data), ?wt, "BLE write (chunked)");
     let mut chunks = data.chunks(MAX_ATT_WRITE).peekable();
     while let Some(chunk) = chunks.next() {
-        write_bounded(p.write(write, chunk, wt), WRITE_TIMEOUT)
+        bounded(p.write(write, chunk, wt), GATT_TIMEOUT)
             .await
             .with_context(|| format!("writing chunk of command {}", hexstr(data)))?;
         WRITES_ACCEPTED.fetch_add(1, Ordering::Relaxed);
@@ -1306,7 +1521,7 @@ pub async fn write_ota_frame(
         WriteType::WithoutResponse
     };
     for chunk in data.chunks(MAX_ATT_WRITE) {
-        write_bounded(p.write(write, chunk, wt), WRITE_TIMEOUT)
+        bounded(p.write(write, chunk, wt), GATT_TIMEOUT)
             .await
             .with_context(|| format!("writing OTA fragment of {}", hexstr(data)))?;
         if !chunk_delay.is_zero() {
@@ -1322,9 +1537,8 @@ pub type NotifyStream = std::pin::Pin<Box<dyn futures::Stream<Item = btleplug::a
 /// Subscribe to the notify characteristic and return the notification stream, so a
 /// caller (the per-light actor) can decode status replies inline in its select loop.
 pub async fn subscribe_notify(p: &Peripheral, notify: &Characteristic) -> Result<NotifyStream> {
-    p.subscribe(notify).await.context("subscribe to notify char")?;
-    let stream = p.notifications().await.context("opening notification stream")?;
-    Ok(stream)
+    bounded(p.subscribe(notify), GATT_TIMEOUT).await.context("subscribe to notify char")?;
+    bounded(p.notifications(), GATT_TIMEOUT).await.context("opening notification stream")
 }
 
 /// Subscribe to the notify characteristic and spawn a background task that logs
@@ -1355,12 +1569,11 @@ pub struct CharInfo {
 /// Connect, discover services, and read every readable characteristic — a
 /// generic GATT dump for identifying unknown / non-standard lights.
 pub async fn inspect(p: &Peripheral) -> Result<Vec<CharInfo>> {
-    connect_bounded(p).await?;
-    discover_bounded(p).await?;
+    connect_and_discover(p).await?;
     let mut out = Vec::new();
     for c in p.characteristics() {
         let value = if c.properties.contains(CharPropFlags::READ) {
-            p.read(&c).await.ok()
+            bounded(p.read(&c), GATT_TIMEOUT).await.ok()
         } else {
             None
         };
@@ -1373,16 +1586,10 @@ pub async fn inspect(p: &Peripheral) -> Result<Vec<CharInfo>> {
     Ok(out)
 }
 
-/// The most recent advertisement RSSI for this peripheral (dBm), if known.
-///
-/// This is **advertisement** RSSI (btleplug exposes no on-demand connected-link
-/// RSSI read). It's only refreshed while a discovery scan sees the
-/// device advertise — and on BlueZ the property is **cleared the moment the
-/// device connects**, so on a connected light this is typically `None` now that
-/// scanning is on-demand. Callers that want a per-session signal number should
-/// use the value [`find_scanned`] captured at discovery time (the actor does).
-/// Good for signal-strength diagnostics, NOT for liveness. Always `None` on
-/// macOS/CoreBluetooth.
+/// The light's last advertising RSSI (dBm), if the platform has one: there is no
+/// way to read a live link's. BlueZ clears it when the light connects, so for a
+/// connected light the value [`find_scanned`] returned is the one to use. For
+/// the log only; it says nothing about whether the light is there.
 pub async fn rssi(p: &Peripheral) -> Option<i16> {
     p.properties().await.ok().flatten().and_then(|pr| pr.rssi)
 }
@@ -1415,8 +1622,7 @@ pub enum DisconnectOutcome {
     /// record of the device is stale — it is still marked connected with no
     /// link behind it — and the call will never be answered. Trying again only
     /// waits as long again for the same silence, so a caller must not simply
-    /// retry (and before 1.11.2 each such call also held one of the shared
-    /// session's 128 D-Bus reply slots for good).
+    /// retry.
     Hung,
 }
 
@@ -1432,10 +1638,6 @@ fn classify_disconnect(res: Option<Result<()>>) -> DisconnectOutcome {
 }
 
 /// Drop a connection, bounded by [`DISCONNECT_TIMEOUT`], reporting what happened.
-///
-/// On BlueZ the call goes out on a connection of its own ([`device_call`]), so
-/// a disconnect left unanswered (a stale record) no longer costs the shared
-/// session a reply slot; before 1.11.2 each stale-record episode cost two.
 #[cfg(target_os = "linux")]
 pub async fn disconnect_outcome(p: &Peripheral) -> DisconnectOutcome {
     let path = match device_call::object_path(&p.id().to_string()) {
@@ -1586,15 +1788,15 @@ mod tests {
         let limit = Duration::from_millis(20);
         // WinRT can leave a write pending for ever; it must fail, naming why.
         let hung = std::future::pending::<std::result::Result<(), std::io::Error>>();
-        let e = write_bounded(hung, limit).await.expect_err("a hung write must fail");
+        let e = bounded(hung, limit).await.expect_err("a hung write must fail");
         assert!(format!("{e:#}").contains("hung platform BLE call"), "{e:#}");
         // A completed write passes through unchanged, success and failure alike.
-        assert!(write_bounded(async { Ok::<(), std::io::Error>(()) }, limit).await.is_ok());
-        let refused = write_bounded(async { Err::<(), _>(std::io::Error::other("refused")) }, limit).await;
+        assert!(bounded(async { Ok::<(), std::io::Error>(()) }, limit).await.is_ok());
+        let refused = bounded(async { Err::<(), _>(std::io::Error::other("refused")) }, limit).await;
         assert!(format!("{:#}", refused.unwrap_err()).contains("refused"));
         // Shorter than the 30 s bluez-async allows a D-Bus call, so both
         // platforms give up at the same point.
-        assert!(WRITE_TIMEOUT < Duration::from_secs(30));
+        assert!(GATT_TIMEOUT < Duration::from_secs(30));
     }
 
     #[test]
@@ -1663,6 +1865,204 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_attempt_ends_when_the_services_are_known() {
+        use Said::*;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // The usual order: nothing yet, link up, answered, services.
+        let mut a = Attempt::new(t0);
+        assert!(a.hear(Connected(false), at(0)).is_none());
+        assert!(a.hear(ServicesResolved(false), at(0)).is_none());
+        assert!(a.hear(Connected(true), at(2)).is_none());
+        assert!(a.hear(Answered(Ok(())), at(3)).is_none());
+        assert!(matches!(a.hear(ServicesResolved(true), at(12)), Some(Ok(()))), "however long they take");
+        // Connected already: BlueZ answers at once and announces nothing.
+        let mut a = Attempt::new(t0);
+        assert!(a.hear(Answered(Ok(())), at(0)).is_none());
+        assert!(a.hear(Connected(true), at(0)).is_none());
+        assert!(matches!(a.hear(ServicesResolved(true), at(0)), Some(Ok(()))));
+        // Answered with success, and no link there: over at once.
+        let mut a = Attempt::new(t0);
+        assert!(a.hear(Connected(false), at(0)).is_none());
+        assert!(a.hear(Answered(Ok(())), at(6)).is_none());
+        let Some(Err(e)) = a.hear(Connected(false), at(6)) else { panic!("still waiting") };
+        assert_eq!((e.what.as_str(), e.up_for), ("connect failed: BlueZ reported success without a link", None));
+        assert!(!e.reached);
+        // Services left over from an earlier link do not count without one.
+        let mut a = Attempt::new(t0);
+        assert!(a.hear(ServicesResolved(true), at(0)).is_none());
+        assert!(matches!(a.hear(Connected(true), at(1)), Some(Ok(()))));
+    }
+
+    #[test]
+    fn an_attempt_that_fails_says_whether_the_link_ever_came_up() {
+        use Said::*;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let failure = |a: &mut Attempt, said, s| match a.hear(said, at(s)) {
+            Some(Err(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        // Refused before there was a link: BlueZ's own words, and no link.
+        let e = failure(&mut Attempt::new(t0), Answered(Err("le-connection-abort-by-local".into())), 1);
+        assert_eq!((e.to_string(), e.up_for), ("connect failed: le-connection-abort-by-local".into(), None));
+        assert!(!e.reached);
+        // The record deleted while connecting: over at once, not in 30 s.
+        let e = failure(&mut Attempt::new(t0), Forgotten, 7);
+        assert!(e.to_string().contains("deleted its record"), "{e}");
+        assert_eq!(e.up_for, None);
+        // Up and down again, whichever way BlueZ puts it.
+        for end in [Connected(false), Answered(Err("Connection canceled".into())), Forgotten] {
+            let mut a = Attempt::new(t0);
+            assert!(a.hear(Connected(true), at(2)).is_none());
+            let e = failure(&mut a, end, 4);
+            assert_eq!(e.up_for, Some(Duration::from_secs(2)));
+            assert_eq!(e.what, "the link came up and dropped again");
+            assert!(e.to_string().ends_with("(the link was up for 2.0 s)"), "{e}");
+            assert!(e.reached, "it held for a while, so the light has answered");
+        }
+        // Reported, and taken back a moment later: nobody has answered.
+        let mut a = Attempt::new(t0);
+        assert!(a.hear(Connected(true), at(2)).is_none());
+        let Some(Err(e)) = a.hear(Connected(false), at(2) + Duration::from_millis(300)) else { panic!("still waiting") };
+        assert_eq!((e.up_for, e.reached), (Some(Duration::from_millis(300)), false));
+    }
+
+    #[test]
+    fn an_attempt_waits_30_s_for_a_link_and_30_more_for_the_services() {
+        let t0 = Instant::now();
+        let mut a = Attempt::new(t0);
+        assert_eq!(a.deadline(), t0 + CONNECT_TIMEOUT);
+        let e = a.timed_out(a.deadline());
+        assert!(e.to_string().contains("no answer from bluetoothd within 30 s"), "{e}");
+        assert_eq!(e.up_for, None);
+        // Up after 21 s, the slowest a weak light has been seen to take.
+        assert!(a.hear(Said::Connected(true), t0 + Duration::from_secs(21)).is_none());
+        assert_eq!(a.deadline(), t0 + Duration::from_secs(21) + DISCOVER_TIMEOUT);
+        let e = a.timed_out(a.deadline());
+        assert_eq!((e.what.as_str(), e.up_for), ("the light did not list its services within 30 s", Some(DISCOVER_TIMEOUT)));
+        assert!(!e.reached, "the link was there and nothing came over it");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_bluez_says_is_read_off_the_right_messages() {
+        use dbus::arg::{PropMap, Variant};
+        use dbus::Message;
+        use Said::*;
+        let path = "/org/bluez/hci0/dev_FA_F8_A9_B9_41_1C";
+        let heard = |m| device_call::heard(m, path, 7, 8);
+        let props = |pairs: &[(&str, bool)]| -> PropMap {
+            pairs.iter().map(|(k, v)| (k.to_string(), Variant(Box::new(*v) as Box<dyn dbus::arg::RefArg>))).collect()
+        };
+        let changed = |path: &str, iface: &str, p: PropMap| {
+            Message::new_signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
+                .unwrap()
+                .append3(iface, p, Vec::<String>::new())
+        };
+        let dev = "org.bluez.Device1";
+        assert_eq!(heard(changed(path, dev, props(&[("Connected", true)]))), [Connected(true)]);
+        assert_eq!(
+            heard(changed(path, dev, props(&[("ServicesResolved", false), ("Connected", false)]))),
+            [Connected(false), ServicesResolved(false)]
+        );
+        // Another device, another interface, another property: nothing.
+        assert_eq!(heard(changed("/org/bluez/hci0/dev_X", dev, props(&[("Connected", true)]))), []);
+        assert_eq!(heard(changed(path, "org.bluez.Battery1", props(&[("Connected", true)]))), []);
+        assert_eq!(heard(changed(path, dev, props(&[("Paired", true)]))), []);
+        // The record deleted: ours, with its Device1 interface.
+        let removed = |path: &str, ifaces: Vec<&str>| {
+            Message::new_signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved")
+                .unwrap()
+                .append2(dbus::Path::from(path.to_string()), ifaces)
+        };
+        assert_eq!(heard(removed(path, vec!["org.freedesktop.DBus.Properties", dev])), [Forgotten]);
+        assert_eq!(heard(removed("/org/bluez/hci0/dev_X", vec![dev])), []);
+        assert_eq!(heard(removed(path, vec!["org.bluez.Battery1"])), []);
+        // The two calls' answers are told apart by their serials.
+        let call = |serial| {
+            let mut m = Message::new_method_call("org.bluez", path, dev, "Connect").unwrap();
+            m.set_serial(serial);
+            m
+        };
+        assert_eq!(heard(call(7).method_return()), [Answered(Ok(()))]);
+        assert_eq!(heard(call(9).method_return()), []);
+        let state = call(8).method_return().append1(props(&[("Connected", true), ("ServicesResolved", true)]));
+        assert_eq!(heard(state), [Connected(true), ServicesResolved(true)]);
+        // BlueZ was restarted meanwhile and has never heard of the device.
+        let unknown = call(8).error(&"org.freedesktop.DBus.Error.UnknownObject".into(), c"Method doesn't exist");
+        assert_eq!(heard(unknown), [Forgotten]);
+        let refused = call(7).error(&"org.bluez.Error.Failed".into(), c"le-connection-abort-by-local");
+        assert_eq!(heard(refused), [Answered(Err("le-connection-abort-by-local".into()))]);
+    }
+
+    #[test]
+    fn only_silence_leaves_a_connection_state_unknown() {
+        for silent in [
+            "Timeout waiting for reply",
+            "Did not receive a reply. Possible causes include: the remote application did not send a reply",
+            "The maximum number of pending replies per connection has been reached",
+        ] {
+            assert!(is_silence(&anyhow::anyhow!("{silent}").context("reading the connection state")), "{silent}");
+        }
+        // BlueZ's answer for a light whose record it has deleted.
+        for answer in [
+            "Method \"GetAll\" with signature \"s\" on interface \"org.freedesktop.DBus.Properties\" doesn't exist",
+            "The name org.bluez was not provided by any .service files",
+        ] {
+            assert!(!is_silence(&anyhow::anyhow!("{answer}")), "{answer}");
+        }
+    }
+
+    fn listed(infos: &[(&str, Option<u8>)]) -> Vec<ListedAdapter<()>> {
+        infos
+            .iter()
+            .map(|(info, address)| ListedAdapter {
+                adapter: (),
+                info: info.to_string(),
+                address: address.map(|last| [0, 1, 2, 3, 4, last]),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adapters_are_numbered_in_a_fixed_order() {
+        // The library walks a hash map, so any order can come in.
+        let mut l = listed(&[("hci10 (x)", None), ("hci1 (x)", None), ("hci0 (x)", None), ("WinRT", None)]);
+        in_order(&mut l);
+        let order: Vec<&str> = l.iter().map(|l| l.info.as_str()).collect();
+        assert_eq!(order, ["hci0 (x)", "hci1 (x)", "hci10 (x)", "WinRT"]);
+    }
+
+    #[test]
+    fn the_adapter_setting_never_guesses() {
+        let l = listed(&[("hci0 (usb:v1D6B)", Some(5)), ("hci1 (usb:v1D6B)", Some(6)), ("hci10 (usb:v1D6B)", Some(7))]);
+        assert_eq!(choose("default", &l), Some(0));
+        assert_eq!(choose("1", &l), Some(1));
+        assert_eq!(choose("hci10", &l), Some(2));
+        assert_eq!(choose("HCI1", &l), Some(1), "the exact id before part of a longer one");
+        assert_eq!(choose("hci", &l), Some(0));
+        for spelling in ["00:01:02:03:04:06", "00-01-02-03-04-06", "000102030406"] {
+            assert_eq!(choose(spelling, &l), Some(1), "{spelling}");
+        }
+        // Not there: no adapter, rather than some other one.
+        for missing in ["3", "hci2", "00:01:02:03:04:FF", "Intel"] {
+            assert_eq!(choose(missing, &l), None, "{missing}");
+        }
+        assert_eq!(choose("default", &listed(&[])), None);
+        // Windows has one, with neither number nor address.
+        assert_eq!(choose("winrt", &listed(&[("WinRT", None)])), Some(0));
+    }
+
+    #[test]
+    fn a_missing_adapter_says_which_ones_there_are() {
+        let e: anyhow::Error =
+            NoAdapter::Unmatched { selector: "hci3".into(), present: vec!["hci0 (x) 00:01:02:03:04:05".into()] }.into();
+        assert!(is_no_adapter(&e), "the service waits for it to appear");
+        assert!(e.to_string().contains("hci3") && e.to_string().contains("00:01:02:03:04:05"), "{e}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_disconnect_reply_maps_as_the_bounded_call_did() {
@@ -1673,10 +2073,6 @@ mod tests {
             DisconnectOutcome::Failed(e) => assert_eq!(format!("{e:#}"), "disconnect failed: Not Connected"),
             other => panic!("{other:?}"),
         }
-        // A call that cannot be answered in time is given the same time as before.
-        assert_eq!(DISCONNECT_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(CONNECT_CALL_TIMEOUT, Duration::from_secs(30));
-        assert!(CONNECT_CALL_TIMEOUT < CONNECT_TIMEOUT);
     }
 
     #[cfg(target_os = "linux")]
@@ -1748,7 +2144,7 @@ mod tests {
         let before = mine();
         let mut stack = BleStack::new();
         // No adapter needed: listing them opens the session either way.
-        let _ = stack.adapter_count().await;
+        let _ = stack.has_adapter("default").await;
         assert!(stack.socket.is_some(), "the new session's socket was not identified");
         assert_eq!(mine(), before + 1);
         stack.rebuild();
@@ -1761,7 +2157,7 @@ mod tests {
         }
         assert_eq!(mine(), before, "the replaced session is still on the bus");
         // And a fresh one opens and is noted as before.
-        let _ = stack.adapter_count().await;
+        let _ = stack.has_adapter("default").await;
         assert!(stack.socket.is_some());
         assert_eq!(mine(), before + 1);
         stack.rebuild();
@@ -1769,8 +2165,8 @@ mod tests {
 
     #[test]
     fn bus_poisoning_is_recognised_anywhere_in_the_chain() {
-        // The exact text dbus-daemon returns (bus/connection.c), as it reached
-        // the log on 2026-09-02 wrapped in the listing context.
+        // The exact text dbus-daemon returns (bus/connection.c), as it arrives:
+        // wrapped in the listing's context.
         let inner = anyhow::anyhow!("The maximum number of pending replies per connection has been reached");
         let wrapped = inner.context("listing peripherals");
         assert!(is_bus_poisoned(&wrapped));
@@ -1793,12 +2189,9 @@ mod tests {
         // whether to wait for an adapter, so the marker must survive that.
         let none = anyhow::Error::from(NoAdapter::None).context("bridge restart failed");
         assert!(is_no_adapter(&none));
-        // Same message as before it had a type of its own.
-        assert_eq!(NoAdapter::None.to_string(), "no Bluetooth adapter found — is Bluetooth enabled?");
 
-        // A listing failure keeps its cause in the chain, printed exactly as the
-        // old `.context("listing BLE adapters")` printed it — and a poisoned
-        // session's refusal is still visible to `is_bus_poisoned` through it.
+        // A listing failure keeps its cause in the chain, where a poisoned
+        // session's refusal is still visible to `is_bus_poisoned`.
         let refused = btleplug::Error::Other(
             "The maximum number of pending replies per connection has been reached".into(),
         );
@@ -1821,7 +2214,7 @@ mod tests {
         // Listed: present, wherever it sits in the list.
         assert_eq!(presence_in("hci0", &[id("hci0")]), Present);
         assert_eq!(presence_in("hci0", &[id("hci1"), id("hci0")]), Present);
-        // The 2026-10-14 incident: hci0 gone, the same dongle back as hci1.
+        // hci0 gone, the same dongle back as hci1.
         assert_eq!(presence_in("hci0", &[id("hci1")]), Gone);
         // No adapter at all (unplugged, or mid re-enumeration).
         assert_eq!(presence_in("hci0", &[]), Gone);

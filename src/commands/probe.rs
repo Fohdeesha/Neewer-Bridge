@@ -6,13 +6,16 @@
 //! commands that read or write config and shovel ArtNet; the `ota` flasher has
 //! its own module for the same reason.
 //!
-//! Two rules this module exists to enforce, both learned the hard way:
+//! Three rules this module exists to enforce, all learned the hard way:
 //!
 //! - **Never report a frame you did not send.** Every id and parameter is
 //!   range-checked at *both* ends before a plan is built ([`build_set_plan`]),
 //!   and the encoder family is an enum ([`TestDriver`]) rather than a string
 //!   matched with a fallback arm. A diagnostic tool that lies is worse than no
 //!   tool.
+//! - **Never send a frame right behind another.** The fixture can lose it, and the
+//!   probe then blames the mode it was testing. Every write goes through
+//!   [`Light::send`], which spaces them.
 //! - **Never leave a light strobing.** Every probe ends on a dim warm white; the
 //!   light holds its last command forever.
 
@@ -24,10 +27,11 @@ use tracing::info;
 
 use crate::ble;
 use crate::config::{parse_mac, KNOWN_DRIVERS};
+use crate::pace::{self, Pacer};
 use crate::protocol::pixel::{self, Block};
 use crate::protocol::{classic, home, infinity, queries};
 
-use super::BLINK_STEP;
+use super::{held, BLINK_STEP};
 
 /// Which optional probes a `test` run should perform. A struct rather than a row
 /// of positional `bool`s, so a call site can't silently transpose two of them.
@@ -43,16 +47,8 @@ pub struct TestProbes {
     pub status: bool,
 }
 
-/// Which encoder family `test` drives the light with.
-///
-/// Parsed once, up front. This used to be the raw `--driver` string matched at
-/// three separate call sites, each with a `_ => classic` arm — so
-/// `--driver classik` silently sent classic frames and reported nothing wrong,
-/// and the "you used auto" hint at the end only fired for the exact literal.
-/// Unknown values are now an error before the adapter is even opened, and the
-/// exhaustive match means a future variant cannot be forgotten at one of the
-/// three sites. (`add` and `Config::validate` already rejected unknown drivers;
-/// `test` was the one path that didn't.)
+/// Which encoder family `test` drives the light with. Parsed once, up front, so
+/// an unknown name is an error before the adapter is even opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestDriver {
     /// Treated as classic for this manual test — real auto-detection by model
@@ -86,15 +82,11 @@ impl TestDriver {
 
     /// A known CCT baseline.
     ///
-    /// ⚠️ cct4, NOT cct2. Hardware-proven on a TL120C (2026-08-25): the 2-byte
-    /// `78 87 02 <brr> <cct>` form is IGNORED by a fixture that is running a
-    /// pixel effect, while the app's 4-byte `78 87 04 <brr> <cct> <gm+50> 00`
-    /// form exits it. Since this method's whole job in the `--pixel`/`--modes`
-    /// probes is to return the light to a known CCT between latching effects,
-    /// the 2-byte form silently did nothing there. cct4 is the frame NEEWER
-    /// Studio itself sends and is accepted by every fixture tested (TL120C /
-    /// TL21C / TL60 / TL97C). The `--set cct:` spec deliberately still sends the
-    /// 2-byte form — that spec exists to probe *that* form (`cctgm:` is the
+    /// ⚠️ cct4, NOT cct2. A fixture that is running a pixel effect ignores the
+    /// 2-byte `78 87 02 <brr> <cct>` form, while the app's 4-byte
+    /// `78 87 04 <brr> <cct> <gm+50> 00` exits the effect (TL120C, 2026-08-25),
+    /// and every fixture tested accepts it. The `--set cct:` spec deliberately
+    /// sends the 2-byte form: it exists to probe that one (`cctgm:` is the
     /// 4-byte one).
     fn cct(self, mac: [u8; 6], brr: u8, cct: u8) -> Vec<u8> {
         match self {
@@ -111,6 +103,22 @@ impl TestDriver {
             TestDriver::Home => home::hsi(1000, hue, 100),
             TestDriver::Auto | TestDriver::Classic => classic::hsi(hue, 100, 100),
         }
+    }
+}
+
+/// The connected light, as the probes see it: they are handed this and not the
+/// peripheral, so none of them can write around the pacer.
+struct Light<'a> {
+    peripheral: &'a Peripheral,
+    write: &'a Characteristic,
+    pacer: Pacer,
+}
+
+impl Light<'_> {
+    /// Send one frame. Up to 20 bytes go out as a single write; a longer frame
+    /// (a pixel palette) is split by the BLE layer.
+    async fn send(&mut self, frame: &[u8]) -> Result<()> {
+        self.pacer.run(pace::MIN_GAP, ble::write_command_chunked(self.peripheral, self.write, frame)).await
     }
 }
 
@@ -132,72 +140,64 @@ pub async fn test(
     let TestProbes { colors, modes, pixel: pixel_probe, status } = probes;
     let mac_bytes = parse_mac(mac)?;
     let drv = TestDriver::parse(driver)?;
-    // Resolve `--set` BEFORE opening the adapter. `build_set_plan` is pure — it
-    // needs nothing but the MAC and the spec — yet it used to run only after
-    // `find_by_mac` (a scan of up to `--seconds`) and a full connect + notify
-    // subscribe, so a misplaced colon cost the whole cycle before saying so.
-    // `artnet_send` validates its flags before it even binds a socket, for
-    // exactly this reason.
+    // Before the adapter is opened, so a misplaced colon does not cost a scan
+    // and a connect first.
     let plan = set.map(|spec| build_set_plan(mac_bytes, spec)).transpose()?;
 
     let adapter = ble::acquire_adapter(adapter_selector).await?;
     let peripheral = ble::find_by_mac(&adapter, mac, Duration::from_secs(seconds)).await?;
-    let chars = ble::connect_and_verify(&peripheral).await?;
+    let chars = held::connect(&peripheral).await?;
 
     // Did we take the blink/CCT path (the only one that actually uses `drv`)?
     // `--status` and `--set` build their frames without it, so the "you used
-    // auto" hint below must not fire for them — as it didn't before, when they
-    // returned early.
+    // auto" hint below must not fire for them.
     let used_driver = !status && plan.is_none();
 
     // Everything from here holds the light, so it runs inside one block with a
-    // SINGLE exit that always releases it. The `--status` and `--set` paths each
-    // used to disconnect by hand while every `?` on the main path (a failed
-    // notify subscribe, a failed blink write, a probe error) returned with the
-    // connection still open — so the fixture only re-advertised once the OS
-    // reaped the process. One owner, one disconnect, no path that can skip it.
+    // single exit that always lets go of it.
     let res: Result<()> = async {
         if let Some(notify) = &chars.notify {
             ble::spawn_notify_logger(&peripheral, notify).await?;
         }
+        let mut light = Light { peripheral: &peripheral, write: &chars.write, pacer: Pacer::default() };
 
         // Status read (`--status`): query firmware version / battery / temperature /
         // state and print the decoded replies. Non-mutating — no blink, no colour
         // change — so it's safe to run anytime. Short-circuits before the blink/CCT
         // sequence.
         if status {
-            return test_status(&peripheral, &chars.write, mac_bytes).await;
+            return test_status(&mut light, mac_bytes).await;
         }
 
         // Single-frame set (`--set SPEC`): send exactly one frame (or pixel palette)
         // and hold it, for guided one-at-a-time testing. The light keeps the state
         // after disconnect. Short-circuits before the blink/CCT sequence.
         if let Some(plan) = plan {
-            return test_set(&peripheral, &chars.write, plan).await;
+            return test_set(&mut light, plan).await;
         }
 
         info!(driver, "blinking light to identify (3×) — watch which fixture flashes");
         for n in 1..=3 {
             info!(blink = n, "power OFF");
-            ble::write_command(&peripheral, &chars.write, &drv.power(mac_bytes, false)).await?;
+            light.send(&drv.power(mac_bytes, false)).await?;
             tokio::time::sleep(BLINK_STEP).await;
             info!(blink = n, "power ON");
-            ble::write_command(&peripheral, &chars.write, &drv.power(mac_bytes, true)).await?;
+            light.send(&drv.power(mac_bytes, true)).await?;
             tokio::time::sleep(BLINK_STEP).await;
         }
 
         info!("setting CCT: 5600K @ 50% brightness");
         // cct raw 56 = 5600K for most lights; 50 = 50% brightness.
-        ble::write_command(&peripheral, &chars.write, &drv.cct(mac_bytes, 50, 56)).await?;
+        light.send(&drv.cct(mac_bytes, 50, 56)).await?;
 
         if colors {
-            probe_colors(&peripheral, &chars.write, drv, mac_bytes).await?;
+            probe_colors(&mut light, drv, mac_bytes).await?;
         }
         if modes {
-            probe_modes(&peripheral, &chars.write, drv, mac_bytes).await?;
+            probe_modes(&mut light, drv, mac_bytes).await?;
         }
         if pixel_probe {
-            probe_pixel(&peripheral, &chars.write, drv, mac_bytes).await?;
+            probe_pixel(&mut light, drv, mac_bytes).await?;
         }
 
         // Give notifications a moment to arrive, then leave cleanly.
@@ -207,10 +207,7 @@ pub async fn test(
     }
     .await;
 
-    if let Err(e) = ble::disconnect(&peripheral).await {
-        // Non-fatal — log and move on.
-        tracing::warn!(error = %e, "disconnect returned an error");
-    }
+    held::let_go().await;
     res?;
 
     if used_driver && drv == TestDriver::Auto {
@@ -225,21 +222,16 @@ pub async fn test(
 /// RGB capability probe (`--colors`): cycle saturated red→green→blue via HSI so a
 /// human can SEE whether the light is RGB or bi-colour (a bi-colour fixture stays
 /// white / ignores it).
-async fn probe_colors(
-    p: &Peripheral,
-    write: &Characteristic,
-    drv: TestDriver,
-    mac: [u8; 6],
-) -> Result<()> {
+async fn probe_colors(light: &mut Light<'_>, drv: TestDriver, mac: [u8; 6]) -> Result<()> {
     info!("RGB capability probe — watch for colour changes (bi-color lights stay white/ignore)");
     for (hue, label) in [(0u16, "RED"), (120, "GREEN"), (240, "BLUE")] {
         info!(hue, "HSI {label} @ 100% sat / 100% brightness");
-        ble::write_command(p, write, &drv.hsi(mac, hue)).await?;
+        light.send(&drv.hsi(mac, hue)).await?;
         tokio::time::sleep(Duration::from_millis(1200)).await;
     }
     // Return to a comfortable dim warm white so we never leave it on a colour.
     info!("restoring dim warm white (2700K @ 12%)");
-    ble::write_command(p, write, &drv.cct(mac, 12, 27)).await?;
+    light.send(&drv.cct(mac, 12, 27)).await?;
     Ok(())
 }
 
@@ -248,18 +240,13 @@ async fn probe_colors(
 /// frames — the TL120C ignores the direct `0xB9`/`0x88` forms. (RGBCW is not
 /// probed here — use `--set rgbcwmac:…` for that.) Watch the light to confirm
 /// each mode engages.
-async fn probe_modes(
-    p: &Peripheral,
-    write: &Characteristic,
-    drv: TestDriver,
-    mac: [u8; 6],
-) -> Result<()> {
+async fn probe_modes(light: &mut Light<'_>, drv: TestDriver, mac: [u8; 6]) -> Result<()> {
     info!("XY probe — CIE coordinate (MAC-addressed 0xB7, as the bridge sends)");
     for (label, x, y) in
         [("D65 white", 3127u16, 3290u16), ("deep red", 6400, 3300), ("green", 3000, 6000)]
     {
         info!(x, y, "XY {label}");
-        ble::write_command(p, write, &classic::xy_mac(mac, 100, x, y)).await?;
+        light.send(&classic::xy_mac(mac, 100, x, y)).await?;
         tokio::time::sleep(Duration::from_millis(1200)).await;
     }
 
@@ -270,7 +257,7 @@ async fn probe_modes(
         ("Cop-Car (red/blue)", infinity::fx(mac, 10, 100, 0, 0, 0, 0, 7, 2, 0)),
     ] {
         info!("FX {label}");
-        ble::write_command(p, write, &bytes).await?;
+        light.send(&bytes).await?;
         tokio::time::sleep(Duration::from_millis(2500)).await;
     }
 
@@ -278,11 +265,11 @@ async fn probe_modes(
     // control (per protocol-analysis.md), then leave a dim warm white — never
     // leave the light strobing an effect (it holds the last command forever).
     info!("exiting FX (power-cycle) and restoring dim warm white (2700K @ 12%)");
-    ble::write_command(p, write, &drv.power(mac, false)).await?;
+    light.send(&drv.power(mac, false)).await?;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    ble::write_command(p, write, &drv.power(mac, true)).await?;
+    light.send(&drv.power(mac, true)).await?;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    ble::write_command(p, write, &drv.cct(mac, 12, 27)).await?;
+    light.send(&drv.cct(mac, 12, 27)).await?;
     Ok(())
 }
 
@@ -291,19 +278,12 @@ async fn probe_modes(
 /// different areas to different values" capability. TL-series pixel fixtures
 /// only (verified on TL120C); other lights ignore it. Each palette is sent as
 /// its param sub-frame then its colour sub-frame(s), spaced ~80 ms as the app
-/// does, and long palettes are chunked to ≤20-byte GATT writes by write_command.
-async fn probe_pixel(
-    p: &Peripheral,
-    write: &Characteristic,
-    drv: TestDriver,
-    mac: [u8; 6],
-) -> Result<()> {
+/// does, and long palettes are split into ≤20-byte GATT writes by the BLE layer.
+async fn probe_pixel(light: &mut Light<'_>, drv: TestDriver, mac: [u8; 6]) -> Result<()> {
     info!("PIXEL probe — per-segment colour + effects (0xB0); watch the tube");
     // The 5 pixel effects that work over direct BLE on the TL120C. For the
     // moving/fire effects, segment 0 is the background and the rest are the
-    // effect's colours. A CCT frame is sent between demos as a visible
-    // separator + known baseline, NOT because a latch needs clearing (that
-    // claim was disproven on hardware 2026-08-24 — see the loop below).
+    // effect's colours.
     let demos: [(&str, u8, Vec<Block>); 4] = [
         (
             "ColorReplacement: red|green|blue|yellow bands",
@@ -334,17 +314,14 @@ async fn probe_pixel(
     ];
     for (label, effect, blocks) in &demos {
         // A CCT-white beat between demos. This is presentation, not
-        // protocol: it visually separates one effect from the next and
-        // leaves the tube white if the next effect is ignored, so the
-        // operator can tell "ignored" from "worked". A running pixel effect
-        // does NOT need clearing — hardware-disproven on a TL120C
-        // (2026-08-24): pixel→pixel palette AND effect+speed changes both
-        // took effect with zero CCT frames on the wire.
-        ble::write_command(p, write, &drv.cct(mac, 50, 56)).await?;
+        // protocol: it separates one effect from the next and leaves the tube
+        // white if the next one is ignored, so the operator can tell "ignored"
+        // from "worked". One pixel effect replaces another without it (TL120C).
+        light.send(&drv.cct(mac, 50, 56)).await?;
         tokio::time::sleep(Duration::from_millis(700)).await;
         info!("PIXEL {label}");
         for frame in pixel::paint(mac, blocks, 100, *effect, 40, 1) {
-            ble::write_command_chunked(p, write, &frame).await?;
+            light.send(&frame).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         tokio::time::sleep(Duration::from_millis(2800)).await;
@@ -363,7 +340,7 @@ async fn probe_pixel(
     // pixel-capable fixture is classic-family anyway.
     info!("restoring dim warm white (2700K @ 12%); if it sticks on an effect, run `--set warmdim`");
     for _ in 0..3 {
-        ble::write_command(p, write, &classic::cct4(12, 27, 0)).await?;
+        light.send(&classic::cct4(12, 27, 0)).await?;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     Ok(())
@@ -482,7 +459,7 @@ fn build_pixel_effect_test(mac: [u8; 6], id: u8) -> (Vec<Vec<u8>>, String) {
 /// replies arrive asynchronously on the notify characteristic — hence the settle
 /// wait at the end. The TL120C firmware handles these MAC reads (the direct `0x80`/
 /// `0x85` version/state queries are dropped by the firmware).
-async fn test_status(p: &Peripheral, write: &Characteristic, mac: [u8; 6]) -> Result<()> {
+async fn test_status(light: &mut Light<'_>, mac: [u8; 6]) -> Result<()> {
     info!("reading status (version / battery / temperature / state); decoded replies below");
     for (label, frame) in [
         ("version (0x9E)", queries::version(mac)),
@@ -491,7 +468,7 @@ async fn test_status(p: &Peripheral, write: &Characteristic, mac: [u8; 6]) -> Re
         ("state (0x8E)", queries::state(mac)),
     ] {
         info!(query = label, "→ query");
-        ble::write_command(p, write, &frame).await?;
+        light.send(&frame).await?;
         // Space the queries so the light's reply queue isn't outrun.
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
@@ -522,11 +499,9 @@ fn build_set_plan(mac: [u8; 6], spec: &str) -> Result<SetPlan> {
             .parse::<u32>()
             .with_context(|| format!("--set {spec}: {what} must be a number"))
     };
-    // Range-checked variants. Casting a parsed u32 straight to u8/u16 used to
-    // wrap silently — `bri:300` became 44 and the probe reported the value it
-    // never sent, which is the worst possible behaviour in a diagnostic tool.
-    // (`--set raw:<hex>` remains the escape hatch for deliberately out-of-spec
-    // frames.)
+    // Range-checked variants: a plain cast would wrap `bri:300` to 44 and then
+    // report a value that was never sent. (`--set raw:<hex>` is the way to send
+    // out-of-spec frames on purpose.)
     let bounded = |i: usize, what: &str, max: u32| -> Result<u32> {
         let v = num(i, what)?;
         if v > max {
@@ -536,11 +511,8 @@ fn build_set_plan(mac: [u8; 6], spec: &str) -> Result<SetPlan> {
     };
     let u8n = |i: usize, what: &str| -> Result<u8> { Ok(bounded(i, what, 255)? as u8) };
     let pct = |i: usize, what: &str| -> Result<u8> { Ok(bounded(i, what, 100)? as u8) };
-    // Effect ids need a LOWER bound too. `bounded` alone let `0` through, and
-    // the builders' catch-all arms then quietly emitted a DIFFERENT effect from
-    // the one the description reported: `fx:0` sends effect 1 (Lightning),
-    // `pixfx:0` sends ColorShift. Reporting a value you did not send is exactly
-    // what the range checks exist to prevent.
+    // Effect ids need a LOWER bound too: the builders turn 0 into some other
+    // effect than the one reported (`fx:0` would send Lightning).
     let id_in = |i: usize, what: &str, lo: u32, hi: u32| -> Result<u8> {
         let v = num(i, what)?;
         if !(lo..=hi).contains(&v) {
@@ -643,15 +615,9 @@ fn build_set_plan(mac: [u8; 6], spec: &str) -> Result<SetPlan> {
                      sending {rendered} (ColorReplacement) speed={speed}"
                 )
             };
-            // reset=true is a DIAGNOSTIC baseline, not a latch clear: painting
-            // CCT-white first means an ignored pixel frame leaves the tube white
-            // instead of holding whatever it showed before, so "worked" and
-            // "ignored" are distinguishable. (The old justification — "a running
-            // pixel effect ignores a new palette/effect until a CCT frame clears
-            // the latch" — was DISPROVEN on a TL120C 2026-08-24: red→green and
-            // ColorReplacement→TwoColorMoving both took effect with zero CCT
-            // frames on the wire. The production `pixel` profile sends no CCT
-            // clear and is correct.)
+            // reset=true is only a baseline (see `test_set`): one pixel effect
+            // replaces another without a CCT frame in between, so the `pixel`
+            // profile sends none.
             (pixel::paint(mac, &blocks, 100, eff, speed, 1), desc, true)
         }
         "pixfx" => {
@@ -720,19 +686,15 @@ fn build_set_plan(mac: [u8; 6], spec: &str) -> Result<SetPlan> {
 /// behind `test --set`, for guided one-value-at-a-time hardware testing. The light
 /// keeps the state after disconnect.
 ///
-/// Most specs paint a CCT-white frame first (`reset`). That is a DIAGNOSTIC
-/// BASELINE — an ignored frame then leaves the light white instead of holding
-/// its previous look, so you can tell "the fixture ignored this" from "nothing
-/// was sent". It is NOT a latch clear: pixel→pixel changes were shown to take
-/// effect with no CCT frame at all (TL120C, 2026-08-24).
-/// Takes an already-built [`SetPlan`]: parsing happens in [`test`] before the
-/// adapter is opened, so this only ever runs against a spec already known good.
-async fn test_set(p: &Peripheral, write: &Characteristic, plan: SetPlan) -> Result<()> {
+/// Most specs paint a CCT-white frame first (`reset`): an ignored frame then
+/// leaves the light white instead of holding its previous look, so "the fixture
+/// ignored this" can be told from "it worked".
+async fn test_set(light: &mut Light<'_>, plan: SetPlan) -> Result<()> {
     let SetPlan { frames, desc, reset } = plan;
 
     if reset {
         info!("painting CCT-white first as a known baseline (an ignored frame will stay white)");
-        ble::write_command(p, write, &classic::cct4(50, 56, 0)).await?;
+        light.send(&classic::cct4(50, 56, 0)).await?;
         tokio::time::sleep(Duration::from_millis(900)).await;
     }
 
@@ -741,7 +703,7 @@ async fn test_set(p: &Peripheral, write: &Characteristic, plan: SetPlan) -> Resu
     // (pixel palettes are multi-frame, spaced ~80ms and MTU-chunked by the BLE layer).
     for round in 0..4 {
         for frame in &frames {
-            ble::write_command_chunked(p, write, frame).await?;
+            light.send(frame).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         if round < 3 {
@@ -760,9 +722,6 @@ mod tests {
 
     #[test]
     fn unknown_driver_names_are_rejected_not_silently_treated_as_classic() {
-        // The whole point of the enum: `--driver classik` used to fall through a
-        // `_ =>` arm and send classic frames while reporting nothing wrong, and
-        // the "you used auto" hint only fired for the exact literal "auto".
         for good in KNOWN_DRIVERS {
             TestDriver::parse(good).unwrap_or_else(|e| panic!("{good} must parse: {e:#}"));
         }
@@ -776,9 +735,7 @@ mod tests {
 
     #[test]
     fn each_driver_emits_its_own_familys_frames() {
-        // These three used to be closures inside `test`, one per frame kind, each
-        // re-matching the driver string. Pinning them keeps the dispatch honest
-        // and documents that `auto` deliberately means classic here.
+        // `auto` deliberately means classic here.
         for drv in [TestDriver::Auto, TestDriver::Classic] {
             assert_eq!(drv.power(TEST_MAC, true), classic::power(true));
             assert_eq!(drv.power(TEST_MAC, false), classic::power(false));
@@ -833,11 +790,8 @@ mod tests {
             vec![classic::rgbcw_mac(TEST_MAC, 100, 255, 0, 0, 0, 0, 0)]
         );
 
-        // `warmdim` is the documented escape hatch — "if the light is stuck on an
-        // effect, run --set warmdim" — so it MUST use the 4-byte form. The 2-byte
-        // form is ignored by a fixture running a pixel effect (HW-proven on a
-        // TL120C 2026-08-25: cct2 left it scrolling, cct4 exited it), which made
-        // the escape hatch silently useless in exactly the case it exists for.
+        // `warmdim` is the documented way out of a stuck effect, so it must use
+        // the 4-byte form: a fixture running a pixel effect ignores the other.
         assert_eq!(
             build_set_plan(TEST_MAC, "warmdim").unwrap().frames,
             vec![classic::cct4(12, 27, 0)],
@@ -861,8 +815,6 @@ mod tests {
 
     #[test]
     fn set_specs_reject_out_of_range_values() {
-        // These used to wrap silently: bri 300 became 44 and the tool logged a
-        // value it had not sent — the worst outcome for a diagnostic probe.
         for spec in [
             "cct:5600:300",       // brightness > 100
             "hsi:400:100:80",     // hue > 360
@@ -885,11 +837,8 @@ mod tests {
 
     #[test]
     fn set_specs_never_send_an_effect_other_than_the_one_reported() {
-        // Only the UPPER bound used to be checked, so `0` slipped through into
-        // the builders' catch-all arms: `fx:0` went out as effect 1 (Lightning)
-        // and `pixfx:0` as ColorShift, both while the log line said "#0". A
-        // diagnostic tool reporting a value it did not send is worse than no
-        // tool, which is why every id now carries a lower bound.
+        // The builders turn an id of 0 into some other effect, so it has to be
+        // refused here.
         for spec in [
             "fx:0:80",           // effect ids start at 1
             "fxdirect:0:80",
@@ -930,9 +879,6 @@ mod tests {
 
     #[test]
     fn fx_preset_table_matches_the_hand_tuned_values() {
-        // `fx_preset`/`fx_preset_direct` used to be two hand-maintained copies of
-        // one table. These are the exact literals they held, so the shared
-        // `fx_preset_params` that replaced them cannot silently change a probe.
         for (id, cct, gm, hue, sat, speed, extra, val2) in [
             (1u8, 56u8, 0i8, 0u16, 0u8, 5u8, 0u8, 0u16), // Lightning
             (9, 0, 0, 240, 100, 6, 0, 0),                // HUE-pulse (blue)

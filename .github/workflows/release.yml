@@ -15,8 +15,10 @@ on:
         required: true
         type: string
 
+# Read-only for the build, which runs third-party build scripts. The release
+# job asks for more itself.
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -118,6 +120,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # To create the release and upload to it.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,0 +1,50 @@
+# Run the tests and clippy on Linux and Windows for every push to master and
+# every pull request, so a release tag is not the first thing to compile the
+# Linux-only code. Like the release workflow, this installs no Rust toolchain:
+# it uses the one on the runner image, and `rust-version` in Cargo.toml turns
+# one that is too old into a clear failure.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces a run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The runners the release is built on.
+          - os: ubuntu-22.04
+            label: linux-x64
+          - os: windows-latest
+            label: windows-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      # btleplug's Linux backend talks to BlueZ over D-Bus.
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Test
+        run: cargo test --locked
+
+      # Never `-D warnings`: the runner's clippy keeps moving, and a new style
+      # lint must not fail a commit that changed nothing about it. The lints
+      # clippy denies by default do fail it.
+      - name: Clippy
+        run: cargo clippy --all-targets --locked

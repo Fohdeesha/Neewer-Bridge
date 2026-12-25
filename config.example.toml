@@ -29,7 +29,7 @@ bind_ip = "0.0.0.0"
 port = 6454
 # --- Multiple DMX sources (optional) ---------------------------------------
 # The bridge can listen on EXTRA ports and/or different bind IPs and merge the
-# streams per channel (see README "Multiple DMX sources & merging"). With a
+# streams per channel (see README "Multiple DMX sources"). With a
 # single input these settings are inactive and nothing changes.
 #   merge: htp = highest value wins | lowest = lowest wins | ltp = the source
 #   that most recently CHANGED a channel owns it (re-streaming the same data
@@ -51,9 +51,11 @@ merge_timeout_secs = 10
 # port    = 6455
 
 [ble]
-# Which Bluetooth adapter to use. "default" = first adapter. You can also give an
-# index ("0", "1", ...) or a substring of the adapter name. Run `neewer-bridge
-# adapters` to list what's available on this machine.
+# Which Bluetooth adapter to use. "default" = the first one. With more than one, name
+# yours: by position ("0", "1", ...), id ("hci1"), address ("AA:BB:CC:DD:EE:FF", Linux
+# only, the one name that never changes) or part of its description. `neewer-bridge
+# adapters` lists them. The bridge never uses another than the one you name: if that is
+# missing, the service waits for it, and started by hand the bridge stops and says so.
 adapter     = "default"
 flush_hz    = 15         # max BLE state updates per light per second (coalescing cap)
 probe_secs  = 20         # how often (s) to check each connection (3 consecutive misses
@@ -73,49 +75,23 @@ refresh_secs = 5         # resend each light's unchanged state (power + colour) 
 # "LE Set Scan Enable" timeouts); this keeps the radio free for the links.
 scan_window_secs = 8     # length of each discovery burst (s) while a light is missing
 scan_pause_secs  = 15    # idle gap between bursts (s) so a powered-off/flaky light is
-                         # polled periodically, never scanned constantly. 0 = scan
-                         # continuously while something's missing (still off when all up)
-# What the bridge may do when the OS Bluetooth stack's record of a light goes STALE.
-# BlueZ (Linux 6.11+ with bluez 5.82) has been seen to keep a light marked
-# "connected" after its link died: connecting to it then silently does nothing and
-# disconnecting never completes, and every such attempt used up one of the 128
-# D-Bus replies the bridge may have outstanding — after which the whole fleet went
-# dark while the process looked healthy. (bluez 5.84 and later fix the daemon
-# side — bluez issue #1421 — but Debian 13 ships 5.82.) The bridge detects the
-# stale record, stops retrying it, and:
-#   auto    = power-cycles the adapter, then restarts bluetoothd if the record
-#             survived that (Linux only; needs permission for both, e.g. root)
-#   adapter = power-cycles the adapter only
-#   off     = parks the light and logs; you clear it (systemctl restart bluetooth)
-# Either step briefly drops every light; they reconnect on their own.
-# A record also counts as stale when Linux has had no working link to a light for
-# 30 s while BlueZ still reports it connected (Linux only; left behind by a brief
-# controller stall), and gets the same treatment. And if Linux has been stuck
-# closing the old connection to a light that is advertising again for 2 minutes
-# (no reconnect to it can finish until then), the same steps run; if that keeps
-# coming back, the next one waits longer each time (5, 10, 20... up to 60 minutes).
-# The same setting covers one more case: if a discovery scan cannot be started at
-# all for 2 minutes while a light is waiting to be found (a wedged controller, or
-# an adapter that refuses to power on), the same steps run once for that episode;
-# "off" disables this too.
-# And another: if writes keep being accepted but no packet leaves the adapter for 90 s
-# (Linux only: the controller has stalled, while every light still reads as connected),
-# the same steps run, and again every 10 minutes while it lasts; "off" only logs it.
-# And one more: if no light is connected and the adapter hears no advertisement from
-# any device for 3 minutes (Linux only: the controller has gone deaf, so no light can
-# ever reconnect), the same steps run, and again every 30 minutes while it lasts.
-# If discovery scans are accepted but no command reaches the adapter for 3 minutes
-# (Linux only: the kernel's discovery is stuck, so a light that drops cannot come
-# back), the same steps run, and again every 10 minutes while it lasts.
-# And a light that is advertising (Linux only: the adapter hears it) but has not
-# been able to connect for 20 minutes, for no reason any of the above can name,
-# gets an adapter power-cycle, and a second reset 2 hours later (a
-# bluetoothd restart in "auto", another power-cycle in "adapter"), then nothing
-# more until it comes back. A light that has gone quiet (off, flat battery, out of
-# range) is never a reason to reset anything.
-# Separately, and whatever this is set to, the bridge restarts
-# itself on whatever adapter is present if the one it is using disappears
-# (unplugged, or reset by the kernel and back under a new name, hci0 -> hci1).
+                         # polled periodically, never scanned constantly (at least a
+                         # minute, once it has been missing for an hour and others are
+                         # connected). 0 = scan continuously while something's missing
+                         # (still off when all up)
+# How far the bridge may go when Bluetooth gets stuck in a way only a reset clears
+# (Linux only): BlueZ still calls a light connected that is gone, the adapter stops
+# passing data or hearing anything, scans stop working, bluetoothd stops answering,
+# or a light is heard advertising and still has not been able to connect for 20
+# minutes (5 if no other light is connected).
+#   auto    = power-cycle the adapter, and restart bluetoothd if that did not help
+#             (needs permission for both, e.g. root)
+#   adapter = only power-cycle the adapter
+#   off     = only say so in the log; `systemctl restart bluetooth` clears it by hand
+# A reset drops every light for a few seconds, so they are rationed: the more there
+# were in the last day, the longer until the next one. A light that is off, flat or
+# out of range does not cause one. Only when no light is connected and no Bluetooth
+# device of any kind is heard for minutes is the adapter itself taken to be deaf.
 stale_link_recovery = "auto"
 # NB: a light stuck on its last colour / ignoring commands has TWO possible causes:
 #   1. WEAK RX LINK (common) — the bridge can't currently reach it. The reconnect loop

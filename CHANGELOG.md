@@ -5,6 +5,34 @@ Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic
 Versioning](https://semver.org/). Each section here is also that release's
 notes on GitHub.
 
+## [1.12.0] - 2026-12-23
+
+### Added
+
+- `[ble] adapter` takes an adapter's address, and `adapters` shows them.
+- `ota` refuses a firmware file named for another model. `--ignore-model` overrides it.
+
+### Changed
+
+- Heads up: if `[ble] adapter` names an adapter that isn't there, the bridge no longer uses a different one. The service waits for it.
+- Adapter resets are rationed, so one bad light can't keep dropping the rest.
+- The log repeats itself a lot less.
+
+### Fixed
+
+- A light that keeps dropping, or was only heard for a moment, no longer gets the adapter reset again and again.
+- With no lights set up, the bridge leaves the adapter alone.
+- With two or more adapters, it uses the same one every time.
+- Stopping takes a second or two instead of up to 30.
+- Weak lights reconnect faster.
+- Lights come back sooner after the adapter hangs, and also when it hears them but can't get through to any.
+- A bluetoothd that stops answering gets restarted.
+- Lights can't flash back on while the failsafe has them off.
+- A lost D-Bus connection gets replaced.
+- ArtNet gear that sends the same sequence number every time works.
+- The .deb leaves `ControllerMode` alone once you've deleted or changed it.
+- Lots of small fixes: hues could be a degree off, `add` hides lights you already have, `ota` gives up when a light keeps asking for the same data, `test` spaces out its frames, stopping a command with Ctrl-C lets go of the light, merged lights stay as they were through a restart.
+
 ## [1.11.2] - 2026-12-09
 
 ### Fixed

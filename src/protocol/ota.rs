@@ -172,14 +172,9 @@ fn truncate_name(name: &str) -> &[u8] {
 ///
 /// Over-long `data` is **clamped** to `kind.block_size()` rather than encoded,
 /// for the same reason [`Header::frame`] truncates the name: LEN must equal the
-/// true payload count on these two-chip fixtures — the radio→LED-MCU UART
-/// reassembler reframes by that length, not by ATT boundaries — and the raw
-/// cast used to wrap silently (300 bytes emitted LEN 44; a 65535-byte Pro block
-/// emitted a length field of 0), producing a malformed frame mid-flash. A
-/// clamped block instead fails the device's additive check-code at the end of
-/// the transfer, which is the protocol's own clean, retryable abort. Callers in
-/// this crate slice with `block_at` so neither path is reachable; the clamp
-/// keeps it unreachable for any future caller of this public API too.
+/// true payload count, because the fixture's reassembler goes by it. A clamped
+/// block fails the check-code at the end of the transfer, which is the
+/// protocol's own clean, retryable abort. [`block_at`] never hands over more.
 pub fn block_frame(kind: BlockKind, data: &[u8], header_byte: u8) -> Vec<u8> {
     // Clamp first, then assert the post-condition — the same shape as
     // `Header::frame`. After the clamp a Std128 length (<= 128) fits a u8 and a
@@ -380,9 +375,7 @@ mod tests {
 
     #[test]
     fn for_image_derives_size_and_check_code_from_the_image() {
-        // `Header::for_image` is the single source of truth for the two fields
-        // the device validates the transfer against; the OTA command used to
-        // re-derive them by hand into a struct literal instead.
+        // The two fields the device checks the transfer against.
         let image: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
         let h = Header::for_image(&image, [3, 0, 5], "TL60 RGB-3");
         assert_eq!(h.size, 5000);

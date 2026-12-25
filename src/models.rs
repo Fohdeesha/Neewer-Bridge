@@ -202,9 +202,8 @@ mod tests {
         // A bi-colour studio panel stays bi-colour.
         assert!(!c.identify("NEEWER-SNL660").unwrap().supports_rgb);
         // cmd_type: TL120C is Infinity (MAC frames); TL21C is direct — and its
-        // hardware-verified override holds (FX works via 0x8B). GM stays true:
-        // the 2026-07-02 "GM no-op" verdict was retracted 2026-07-04 (subtle
-        // render; the TL97C's OLED tracked ±50 — nj0's haveGM is right).
+        // hardware-verified override holds (FX works via 0x8B). GM is subtle to
+        // the eye but works (its twin, the TL97C, shows the value on its display).
         assert_eq!(tl.cmd_type, 2);
         let tl21 = c.identify("NEEWER-TL21C").unwrap();
         assert_eq!(tl21.cmd_type, 1);
@@ -219,8 +218,7 @@ mod tests {
     /// same model twice — the later block is unreachable dead weight and drifts
     /// silently if only one copy gets a future correction. Same for a product ID
     /// or name_match claimed by two models: whichever the match loop visits
-    /// first wins, invisibly. This is the regression gate for the extractor's
-    /// merge step (it once emitted both "CB200B PRO" and "CB200B Pro").
+    /// first wins, invisibly.
     #[test]
     fn catalog_has_no_case_insensitive_duplicates() {
         let c = Catalog::builtin();

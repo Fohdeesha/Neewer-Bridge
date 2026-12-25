@@ -12,7 +12,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use tracing::{debug, error, info, warn};
 
 use neewer_bridge::config::{self, Config};
-use neewer_bridge::{bridge, commands, logging};
+use neewer_bridge::{bridge, commands, logging, recovery, shutdown};
 
 /// The Debian package installs the binary here…
 const PACKAGED_EXE_DIR: &str = "/usr/bin";
@@ -198,7 +198,8 @@ enum Command {
     /// Flash a firmware image to a light over the custom 0x78 OTA block protocol.
     ///
     /// SAFETY: `--check` only probes (link + OTA type) and never writes firmware;
-    /// the real flash requires `--confirm`. A link-stability precheck aborts before
+    /// the real flash requires `--confirm`. A file named for another model than the
+    /// light is refused either way. A link-stability precheck aborts before
     /// any firmware byte is sent if the connection will not hold, so a marginal link
     /// fails safe. The device drives the transfer via ACKs and validates a check-code
     /// before committing — a dropped block fails cleanly and is retryable, not a brick.
@@ -225,6 +226,10 @@ enum Command {
         /// Actually flash. Required for the real write (guards against accidents).
         #[arg(long)]
         confirm: bool,
+        /// Go ahead although the file is named for another model than the light. The
+        /// light accepts any image whose bytes add up, so be sure it is the right one.
+        #[arg(long)]
+        ignore_model: bool,
         /// Seconds the link must stay connected in the pre-flash stability check.
         ///
         /// Must be ≥ 1: a zero-second "stability check" is not one, and it used
@@ -416,17 +421,36 @@ fn config_hint(config_path: &Path) -> String {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// How long leaving may wait for a Bluetooth reset that is running. One takes
+/// about 4 s, and systemd kills the service 20 s after asking it to stop.
+const RESET_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("starting the async runtime");
+    let (code, log_guards) = runtime.block_on(run());
+    // The runtime itself is not shut down: that would wait for every D-Bus call
+    // still out, up to 30 s for a light that does not answer. Only one thing
+    // must finish: an adapter that was powered off has to come back on.
+    if !recovery::wait_for_step(RESET_GRACE) {
+        warn!("leaving although a Bluetooth reset is still running; check that the adapter is on");
+    }
+    // `exit` runs no destructors, and this one writes out the log lines still
+    // queued for the file.
+    drop(log_guards);
+    std::process::exit(code);
+}
+
+/// Everything but the way out. Returns the exit status and what keeps the file
+/// log going.
+async fn run() -> (i32, logging::LogGuards) {
     let cli = Cli::parse();
     let config_path = resolve_config_path(cli.config.as_ref());
     // Initialise logging from the config's [logging] section (falling back to
     // defaults if the config is missing/invalid — logging must never fail to come
-    // up). The returned guards must live for the whole run to keep the
-    // non-blocking file writer flushing.
+    // up).
     let loaded = Config::load(&config_path);
     let log_cfg = loaded.as_ref().map(|c| c.logging.clone()).unwrap_or_default();
-    let _log_guards = logging::init(&log_cfg, cli.verbose);
+    let log_guards = logging::init(&log_cfg, cli.verbose);
 
     // Version banner — first line of every invocation, so any log capture
     // (screen buffer, rotated file, bug report) records which build produced it.
@@ -473,17 +497,31 @@ async fn main() {
         ),
     }
 
-    if let Err(e) = dispatch(&cli, &config_path, exists, loaded).await {
-        // Print the full error chain for debuggability.
-        error!("{:#}", e);
-        let code = exit_code(&e);
-        // Drop the logging guards explicitly: `process::exit` runs no
-        // destructors, so without this the non-blocking file writer could be
-        // torn down with this very error still queued — losing the one line
-        // that explains the exit.
-        drop(_log_guards);
-        std::process::exit(code);
-    }
+    let bridge = matches!(cli.command, None | Some(Command::Run { .. }));
+    let work = dispatch(&cli, &config_path, exists, loaded);
+    let result = if bridge {
+        // It handles a stop itself, and leaves the lights connected.
+        work.await
+    } else {
+        shutdown::listen();
+        tokio::select! {
+            result = work => result,
+            _ = shutdown::requested() => {
+                commands::interrupted();
+                commands::let_go().await;
+                return (shutdown::FORCED_EXIT, log_guards);
+            }
+        }
+    };
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            // Print the full error chain for debuggability.
+            error!("{:#}", e);
+            exit_code(&e)
+        }
+    };
+    (code, log_guards)
 }
 
 /// Run the selected command. `loaded` is the single config parse `main` already
@@ -514,11 +552,35 @@ async fn dispatch(
             commands::scan(&cfg, *seconds, *all, *json).await
         }
         Command::Add { mac, driver, profile, universe, name, blink, address, cct_min, cct_max } => {
+            let cfg = load()?;
+            let flags = match mac {
+                Some(mac) => {
+                    // clap's `requires` on --mac already rejected a missing
+                    // flag before we got here; these keep the unwrap honest if
+                    // that ever changes.
+                    let flags = commands::AddFlags {
+                        mac,
+                        driver: driver.as_deref(),
+                        profile: profile.as_deref(),
+                        universe: universe.context("--universe is required with --mac")?,
+                        address: address.context("--address is required with --mac")?,
+                        name: name.as_deref(),
+                        cct_min: *cct_min,
+                        cct_max: *cct_max,
+                        blink: *blink,
+                    };
+                    // Before the seeding below: an `add` that cannot work must
+                    // not leave a config file behind.
+                    flags.check(&cfg.lights)?;
+                    Some(flags)
+                }
+                None => None,
+            };
             // First run: start the live config off as a copy of the shipped
             // example, so it keeps every documented default and comment instead
             // of being a bare file holding only the light just added. Purely a
             // convenience — if no example is on disk, `append_light` creates the
-            // file from scratch as before.
+            // file from scratch.
             if !exists {
                 match config::seed_from_example(config_path) {
                     Ok(Some(example)) => info!(
@@ -542,22 +604,11 @@ async fn dispatch(
                     })
                     .map_err(config_fault)?
             } else {
-                load()?
+                cfg
             };
-            let added = match mac {
-                Some(mac) => {
-                    // clap's `requires` on --mac already rejected a missing
-                    // flag before we got here (and before the seeding above);
-                    // these keep the unwrap honest if that ever changes.
-                    let universe = universe.context("--universe is required with --mac")?;
-                    let address = address.context("--address is required with --mac")?;
-                    commands::add_noninteractive(
-                        config_path, &cfg.ble.adapter, mac, driver.as_deref(), profile.as_deref(),
-                        universe, address, name.as_deref(), *cct_min, *cct_max, *blink,
-                    )
-                    .await
-                }
-                None => commands::add(config_path, &cfg.ble.adapter).await,
+            let added = match &flags {
+                Some(flags) => commands::add_noninteractive(config_path, &cfg, flags).await,
+                None => commands::add(config_path, &cfg).await,
             };
             // The service reads its config once, at start.
             if added.is_ok() && config_path == Path::new(PACKAGED_CONFIG) {
@@ -596,7 +647,9 @@ async fn dispatch(
             };
             commands::test(&cfg.ble.adapter, mac, driver, *seconds, probes, set.as_deref()).await
         }
-        Command::Ota { mac, file, version, name, check, confirm, settle_secs, seconds, chunk_delay_ms } => {
+        Command::Ota {
+            mac, file, version, name, check, confirm, ignore_model, settle_secs, seconds, chunk_delay_ms,
+        } => {
             let cfg = load()?;
             // Version: explicit flag wins; else derive from the filename's
             // V<maj>.<min>.<patch> marker. Refusing to guess beats stamping a
@@ -624,8 +677,8 @@ async fn dispatch(
                     .to_string(),
             };
             commands::ota(
-                &cfg.ble.adapter, mac, file, ver, &header_name, *confirm, *check, *settle_secs,
-                *seconds, *chunk_delay_ms,
+                &cfg.ble.adapter, mac, file, ver, &header_name, *confirm, *check, *ignore_model,
+                *settle_secs, *seconds, *chunk_delay_ms,
             )
             .await
         }
@@ -691,9 +744,7 @@ mod tests {
     #[test]
     fn verbatim_prefix_is_stripped_for_display() {
         let s = |p: &str| strip_verbatim(PathBuf::from(p)).to_string_lossy().into_owned();
-        // What `canonicalize` actually hands back on Windows, and what used to
-        // reach the `loaded config` line while every other mention of the same
-        // file printed the plain form.
+        // What `canonicalize` hands back on Windows.
         assert_eq!(s(r"\\?\C:\Users\me\config.toml"), r"C:\Users\me\config.toml");
         assert_eq!(s(r"\\?\D:\"), r"D:\");
         // A UNC path keeps its `\\server\share` form — stripping the whole

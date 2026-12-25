@@ -3,12 +3,9 @@
 //!
 //! The request is a **latch**, not an event. The bridge waits for a stop in
 //! several places in turn — serving, backing off before a restart, waiting for
-//! an adapter — and each of those used to create its own `ctrl_c()` future. A
-//! signal that landed in the gap between two of them was swallowed: once tokio
-//! has installed its handler the default "terminate" disposition is gone for
-//! the life of the process, and a signal nobody is listening for at that moment
-//! is simply dropped. Under systemd that meant a `stop` that did nothing until
-//! `TimeoutStopSec` ran out and the process was killed.
+//! an adapter — and with a `ctrl_c()` of its own in each, a signal between two of
+//! them would be lost: once tokio has installed its handler, one that nobody is
+//! listening for is dropped.
 //!
 //! [`listen`] starts ONE task that owns the signal streams for the rest of the
 //! process and records the first request; [`requested`] resolves at once if a
@@ -21,9 +18,9 @@ use std::sync::{Once, OnceLock};
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-/// Exit status for a forced stop (a second Ctrl-C / SIGTERM): 128 + SIGINT, the
-/// shell convention for "interrupted".
-const FORCED_EXIT: i32 = 130;
+/// Exit status for a command that was interrupted, and for a forced stop of the
+/// bridge (a second Ctrl-C / SIGTERM): 128 + SIGINT, the shell convention.
+pub const FORCED_EXIT: i32 = 130;
 
 fn latch() -> &'static watch::Sender<Option<&'static str>> {
     static LATCH: OnceLock<watch::Sender<Option<&'static str>>> = OnceLock::new();
@@ -31,9 +28,8 @@ fn latch() -> &'static watch::Sender<Option<&'static str>> {
 }
 
 /// Start listening for stop requests. Idempotent; must be called from within a
-/// tokio runtime. Commands that don't call it keep the default signal
-/// behaviour (Ctrl-C ends the process at once), which is right for one-shot
-/// tools like `scan`.
+/// tokio runtime. From then on nothing ends the process but the one who asks
+/// [`requested`], or a second request.
 pub fn listen() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
@@ -129,8 +125,7 @@ mod tests {
             "nothing has asked for a stop yet"
         );
         latch().send_replace(Some("SIGTERM"));
-        // Two waits started AFTER the request — the gap a per-wait signal
-        // future used to lose — both see it.
+        // Two waits started AFTER the request both see it.
         assert_eq!(requested().await, "SIGTERM");
         assert_eq!(requested().await, "SIGTERM");
     }

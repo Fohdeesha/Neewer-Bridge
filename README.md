@@ -24,10 +24,10 @@ Tested against real TL120C, TL21C, TL60 RGB, and TL97C fixtures.
    This scans, blinks the light it found so you know which one it is, asks for
    an ArtNet universe and DMX address, and writes the entry to `config.toml`
    (creating it from the bundled `config.example.toml` the first time, so you
-   get the fully commented file). Run it once per light. The model is
-   recognized from the Bluetooth name (140 models known), so the driver,
-   channel profile, and CCT range are filled in for you. `neewer-bridge lights`
-   shows the channel map you ended up with.
+   get the fully commented file). Run it once per light; lights already in the
+   config aren't listed again. The model is recognized from the Bluetooth name
+   (140 models known), so the driver, channel profile, and CCT range are filled
+   in for you. `neewer-bridge lights` shows the channel map you ended up with.
 
 3. Start the bridge:
 
@@ -76,7 +76,8 @@ which turns classic Bluetooth off (the lights are Bluetooth LE only, and the
 classic side has wedged scanning on cheap adapters). Classic devices such as
 headphones won't work on that adapter while it's set. Removing the package
 takes the line out again, and a `ControllerMode` you set yourself is left
-alone.
+alone. If you want classic Bluetooth back, delete the line and run
+`sudo systemctl restart bluetooth`; upgrades won't put it back.
 
 ## Commands
 
@@ -92,9 +93,9 @@ Run `neewer-bridge <command> --help` for the flags on each.
 | `monitor` | Print incoming ArtNet without touching any lights. |
 | `artnet-send` | Send test DMX values without needing a console. |
 | `models` | List the built-in model catalog. |
-| `adapters` | List Bluetooth adapters. |
+| `adapters` | List Bluetooth adapters and their addresses. |
 | `inspect <MAC>` | Dump a device's GATT services (for unknown lights). |
-| `ota <MAC>` | Flash Neewer firmware to a light. `--check` dry-runs, `--confirm` writes. Stop the bridge first. |
+| `ota <MAC>` | Flash Neewer firmware to a light. `--check` dry-runs, `--confirm` writes. Refuses a file named for another model. Stop the bridge first. |
 
 `-v` turns on debug logging (shows every BLE write as hex), `-vv` adds the
 Bluetooth wire logs. `--config PATH` points at a different config file; by
@@ -123,7 +124,7 @@ bind_ip = "0.0.0.0"
 port    = 6454
 
 [ble]
-adapter  = "default"    # or an index ("0") or a name substring
+adapter  = "default"    # or a position ("0"), an id ("hci1"), an address, or part of the name
 flush_hz = 15           # max BLE updates per light per second
 refresh_secs = 5        # resend unchanged colours every 5 s in case a light missed one; 0 = off
 stale_link_recovery = "auto"   # Linux: how far the bridge may go to reset the Bluetooth stack (see the example config)
@@ -263,41 +264,25 @@ for each source.
   light and its channel range; `neewer-bridge lights` shows where each one sits.
 - **ArtNet isn't arriving.** Check the source targets this host's IP and the
   right universe. `neewer-bridge monitor` shows what's actually being received.
-- **A light shows as connected but ignores everything, or the whole fleet went
-  dark with `maximum number of pending replies` in the log.** The OS Bluetooth
-  stack's record of a light has gone stale (BlueZ keeps it marked connected
-  after the link died, so connects do nothing and disconnects never finish).
-  The bridge detects this, parks the light and clears the record by
-  power-cycling the adapter or, if needed, restarting bluetoothd — see
-  `stale_link_recovery` in the example config. On Linux it also catches a light
-  that a brief adapter hiccup left half-disconnected (Linux has dropped the
-  link, BlueZ still says connected) within about half a minute. With recovery
-  turned off, `systemctl restart bluetooth` clears it by hand. The underlying bluetoothd
-  bug is fixed in bluez 5.84 and later; Debian 13 ships 5.82, which still has
-  it. If its Bluetooth session is ever refused outright, the bridge restarts
-  itself and logs why.
-- **Every light dropped at once and the log says the Bluetooth adapter
-  disappeared.** The dongle was unplugged or reset by the kernel, which can
-  bring it back under a new name (`hci0` becomes `hci1`). The bridge notices
-  within about 15 seconds and restarts on whatever adapter is there, waiting
-  for one if there is none. Each light picks up where it was. If discovery
-  scans keep failing while the adapter is still there, it power-cycles the
-  adapter after two minutes (see `stale_link_recovery`).
-- **Every light stopped responding at once, with `link tx timeout` in `dmesg`.**
-  The Bluetooth controller has stopped passing traffic, while Linux still
-  reports the lights as connected. The bridge notices within about two minutes,
-  logs it, and power-cycles the adapter or, if needed, restarts bluetoothd (see
-  `stale_link_recovery`). By hand: `btmgmt power off`, `btmgmt power on`,
-  `systemctl restart bluetooth`.
-- **Some lights work, but one that dropped never comes back.** If the log says
-  `Bluetooth discovery is stuck`, Linux has stopped scanning, so nothing that
-  drops can reconnect; the bridge power-cycles the adapter after three minutes.
-  If Linux is stuck closing a light's old connection, no reconnect to it can
-  finish, and the bridge power-cycles the adapter after two minutes.
-  A light that is advertising but hasn't been able to connect for 20 minutes, for
-  no reason the bridge can name, gets an adapter power-cycle too, and a
-  bluetoothd restart two hours later. A light that has gone quiet (off, flat
-  battery, out of range) is left alone; the log says so.
+- **Every light dropped for a few seconds and the log mentions a reset.** On
+  Linux, Bluetooth can get stuck in ways only a reset clears: the adapter stops
+  passing data or hearing anything, scans stop working, bluetoothd stops
+  answering, or BlueZ still calls a light connected that is long gone. The bridge
+  notices, logs what it found, and power-cycles the adapter, then restarts
+  bluetoothd if that wasn't enough. Resets are rationed, so one bad light can't
+  keep dropping the others. How far it may go is `stale_link_recovery` in the
+  config. By hand: `sudo systemctl restart bluetooth`.
+- **One light won't reconnect while the others are fine.** If the log says it's
+  not advertising, it's off, flat or out of range, and nothing is reset for it.
+  If it is advertising but hasn't been able to connect for 20 minutes, the
+  adapter gets a reset, and another one two hours later if that didn't help.
+- **The log says the Bluetooth adapter disappeared.** It was unplugged, or the
+  kernel reset it, which can bring it back under a new name (`hci0` becomes
+  `hci1`). The bridge recognizes it by its address and carries on when it's back.
+- **The log says no adapter matches.** `[ble] adapter` names one that isn't
+  there, and the bridge won't use another instead. The service waits for it;
+  started by hand, the bridge stops. `neewer-bridge adapters` lists what there
+  is.
 
 ## Building from source
 

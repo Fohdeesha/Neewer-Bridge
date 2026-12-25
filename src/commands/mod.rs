@@ -2,7 +2,8 @@
 //!
 //! The two commands with real machinery behind them live in their own modules:
 //! [`probe`] (`test`, its probes and the `--set` spec language) and [`ota`] (the
-//! firmware flasher). What stays here reads or writes config, or shovels ArtNet.
+//! firmware flasher, with [`image_name`] for what a file's name says). What stays
+//! here reads or writes config, or shovels ArtNet.
 
 use anyhow::{bail, Context, Result};
 use btleplug::platform::Peripheral;
@@ -19,6 +20,8 @@ use crate::driver::Driver;
 use crate::models::Catalog;
 use crate::profile::Profile;
 
+mod held;
+mod image_name;
 mod ota;
 mod probe;
 
@@ -27,7 +30,9 @@ mod probe;
 pub use probe::{test, TestProbes};
 // `ota` is a module here and a function in the re-export; they occupy different
 // namespaces, so `commands::ota(..)` keeps meaning the command it always did.
-pub use ota::{ota, parse_version_triplet, version_from_filename};
+pub use held::let_go;
+pub use image_name::{parse_version_triplet, version_from_filename};
+pub use ota::{interrupted, ota};
 
 /// Minimal JSON string escaping (quotes + backslashes) for `scan --json`.
 fn json_escape(s: &str) -> String {
@@ -59,8 +64,8 @@ async fn prompt_default(reader: &mut BufReader<Stdin>, msg: &str, default: &str)
     Ok(if s.is_empty() { default.to_string() } else { s })
 }
 
-/// `adapters` — list the BLE adapters the OS exposes, with the index/name to put
-/// in `[ble] adapter`. Helps pick a specific dongle when more than one is present.
+/// `adapters` — list the BLE adapters the OS exposes, with what to put in
+/// `[ble] adapter` to pick one.
 pub async fn adapters() -> Result<()> {
     let list = ble::list_adapters().await?;
     if list.is_empty() {
@@ -71,9 +76,9 @@ pub async fn adapters() -> Result<()> {
         println!("  [{i}] {info}");
     }
     println!(
-        "\nSet `[ble] adapter` in your config to the index (e.g. \"{}\") or a\n\
-         substring of the name. \"default\" uses the first one.",
-        list.last().map(|(i, _)| *i).unwrap_or(0)
+        "\nWith more than one, set `[ble] adapter` in your config to the number, the id\n\
+         (like \"hci1\") or, where it is shown, the address, which is the one that never\n\
+         changes. \"default\" uses the first one."
     );
     Ok(())
 }
@@ -105,8 +110,31 @@ pub fn models() -> Result<()> {
             extra.join(","),
         );
     }
-    println!("\n{} models. Edit models.toml to add/correct; `add` auto-fills these from a light's BLE name.", cat.models.len());
+    println!("\n{}", models_footer(cat.models.len()));
     Ok(())
+}
+
+/// The closing lines of `models`. The list is compiled in, so what they point to
+/// is the light's own entry in the config.
+fn models_footer(models: usize) -> String {
+    format!(
+        "{models} models, built into this version. `add` fills these in from the light's Bluetooth name.\n\
+         Light not listed, or listed wrong? Set driver, profile, cct_min, cct_max and cmd_type for it\n\
+         in config.toml; {} explains each one.",
+        config::EXAMPLE_FILE
+    )
+}
+
+/// What `add` says about a light the model list does not have.
+fn unknown_model_note(ble_name: &str, config_path: &Path) -> String {
+    format!(
+        "Unknown model (Bluetooth name {ble_name:?}). The driver and profile offered below are a guess,\n\
+         and the CCT range is set to {}00-{}00K. Check them against the light's manual; all of them\n\
+         can be changed later in {}.",
+        config::DEFAULT_CCT_MIN,
+        config::DEFAULT_CCT_MAX,
+        config_path.display()
+    )
 }
 
 /// `lights` — print every configured light and its DMX channel mapping, showing
@@ -239,14 +267,47 @@ pub async fn scan(cfg: &config::Config, seconds: u64, all: bool, json: bool) -> 
     Ok(())
 }
 
+/// How the config names the light with this MAC, if it has that light.
+fn configured_as(lights: &[LightCfg], mac: &str) -> Option<String> {
+    let light = lights.iter().find(|l| config::mac_eq(&l.mac, mac))?;
+    let mac = config::normalize_mac(mac);
+    Some(match light.name.as_deref() {
+        Some(name) if !name.is_empty() => format!("{name} ({mac})"),
+        _ => mac,
+    })
+}
+
+/// Take the lights the config already has out of what a scan found: `add` could
+/// only refuse them, after every question. Returns the lights left and the names
+/// of the ones taken out.
+fn skip_configured<T>(
+    found: Vec<T>,
+    lights: &[LightCfg],
+    mac: impl Fn(&T) -> &str,
+) -> (Vec<T>, Vec<String>) {
+    let (mut new, mut known) = (Vec::new(), Vec::new());
+    for light in found {
+        match configured_as(lights, mac(&light)) {
+            Some(name) => known.push(name),
+            None => new.push(light),
+        }
+    }
+    (new, known)
+}
+
 /// `add` — interactive pairing: scan, pick a light, blink it to identify, then
 /// append a ready-to-edit `[[lights]]` entry to the config file.
-pub async fn add(config_path: &Path, adapter_selector: &str) -> Result<()> {
-    let adapter = ble::acquire_adapter(adapter_selector).await?;
+pub async fn add(config_path: &Path, cfg: &config::Config) -> Result<()> {
+    let adapter = ble::acquire_adapter(&cfg.ble.adapter).await?;
     let found = ble::scan(&adapter, 6).await?;
     let neewer: Vec<_> = found.into_iter().filter(|f| f.is_neewer).collect();
+    let (neewer, known) = skip_configured(neewer, &cfg.lights, |f| &f.address);
     if neewer.is_empty() {
-        println!("\nNo Neewer lights found. Power one on, bring it close, and retry.");
+        if known.is_empty() {
+            println!("\nNo Neewer lights found. Power one on, bring it close, and retry.");
+        } else {
+            println!("\nNo new lights found. Already in the config: {}.", known.join(", "));
+        }
         return Ok(());
     }
 
@@ -255,6 +316,9 @@ pub async fn add(config_path: &Path, adapter_selector: &str) -> Result<()> {
         let rssi = f.rssi.map(|r| r.to_string()).unwrap_or_else(|| "?".into());
         let name = if f.name.is_empty() { "(no name)" } else { &f.name };
         println!("  [{}] {:<22} {:<18} {}dBm", i + 1, name, f.address, rssi);
+    }
+    if !known.is_empty() {
+        println!("\n  Already in the config, so not listed: {}.", known.join(", "));
     }
 
     let mut reader = BufReader::new(tokio::io::stdin());
@@ -285,11 +349,7 @@ pub async fn add(config_path: &Path, adapter_selector: &str) -> Result<()> {
             (m.driver.clone(), m.profile().as_str().to_string(), m.cct_min, m.cct_max, m.name.clone())
         }
         None => {
-            println!(
-                "\nUnknown model (BLE name {:?}) — using safe defaults; verify the\n\
-                 driver/profile/CCT range afterwards (add it to models.toml once known).",
-                light.name
-            );
+            println!("\n{}", unknown_model_note(&light.name, config_path));
             let dn = if light.name.is_empty() { light.address.clone() } else { light.name.clone() };
             ("auto".to_string(), "full".to_string(), config::DEFAULT_CCT_MIN, config::DEFAULT_CCT_MAX, dn)
         }
@@ -310,12 +370,15 @@ pub async fn add(config_path: &Path, adapter_selector: &str) -> Result<()> {
     println!("Connecting to blink the light so you can identify it…");
     let mac_bytes = parse_mac(&light.address)?;
     let drv = Driver::resolve(&driver, Profile::Full, mac_bytes, &light.name, 2);
-    match ble::connect_and_verify(&light.peripheral).await {
+    match held::connect(&light.peripheral).await {
         Ok(chars) => {
             blink_to_identify(&light.peripheral, &chars, &drv).await;
-            let _ = ble::disconnect(&light.peripheral).await;
+            let_go().await;
         }
-        Err(e) => warn!(error = %e, "could not connect to blink; you can still add it manually"),
+        Err(e) => warn!(
+            error = %format!("{e:#}"),
+            "could not connect to blink; you can still add it manually"
+        ),
     }
 
     let confirm = prompt_default(&mut reader, "Did the right light blink? [Y/n]: ", "y").await?;
@@ -370,12 +433,9 @@ pub async fn add(config_path: &Path, adapter_selector: &str) -> Result<()> {
 pub async fn inspect(adapter_selector: &str, mac: &str, seconds: u64) -> Result<()> {
     let adapter = ble::acquire_adapter(adapter_selector).await?;
     let peripheral = ble::find_by_mac(&adapter, mac, Duration::from_secs(seconds)).await?;
-    // Release the light before anything can return: `ble::inspect` connects
-    // first and can then fail in service discovery, and a plain `?` there left
-    // the connection open, so the fixture didn't re-advertise until the process
-    // was reaped. Same rule `test`/`ota` follow.
+    held::hold(&peripheral);
     let res = ble::inspect(&peripheral).await;
-    let _ = ble::disconnect(&peripheral).await;
+    let_go().await;
     let infos = res?;
     println!("\nConnected to {mac} — {} characteristics:\n", infos.len());
     for ci in &infos {
@@ -390,56 +450,100 @@ pub async fn inspect(adapter_selector: &str, mac: &str, seconds: u64) -> Result<
     Ok(())
 }
 
+/// What `add --mac` was given on the command line. A struct rather than a row of
+/// arguments, so all of it can be checked in one place before anything happens.
+#[derive(Debug, Clone, Copy)]
+pub struct AddFlags<'a> {
+    pub mac: &'a str,
+    pub driver: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub universe: u16,
+    pub address: u16,
+    pub name: Option<&'a str>,
+    pub cct_min: Option<u8>,
+    pub cct_max: Option<u8>,
+    pub blink: bool,
+}
+
+impl AddFlags<'_> {
+    /// Refuse what can never become a light entry: a light that is in the config
+    /// already, an unknown driver or profile, channels past the end of the
+    /// universe. For before the scan, so a typo fails at once.
+    pub fn check(&self, configured: &[LightCfg]) -> Result<()> {
+        if let Some(light) = configured_as(configured, self.mac) {
+            bail!("{light} is already in the config");
+        }
+        // The config's own rules decide. What the model has yet to fill in is
+        // stood in for by the shortest profile and a range that is in order.
+        let entry = LightCfg {
+            mac: self.mac.to_string(),
+            name: None,
+            driver: self.driver.unwrap_or("auto").to_string(),
+            profile: self.profile.unwrap_or("cct").to_string(),
+            universe: self.universe,
+            address: self.address,
+            power_on_connect: true,
+            cct_min: self.cct_min.or(self.cct_max).unwrap_or(config::DEFAULT_CCT_MIN),
+            cct_max: self.cct_max.or(self.cct_min).unwrap_or(config::DEFAULT_CCT_MAX),
+            cmd_type: 2,
+        };
+        let alone = config::Config { lights: vec![entry], ..Default::default() };
+        alone.validate().context("cannot add this light")
+    }
+}
+
+/// Why `add --mac` does not know the light's model: the lookup's own error if it
+/// failed, so an adapter that will not scan is not reported as a missing light.
+fn why_no_model(lookup: Option<&anyhow::Error>, ble_name: &str) -> String {
+    match lookup {
+        Some(e) => format!("{e:#}"),
+        None if ble_name.is_empty() => "the light sent no Bluetooth name".to_string(),
+        None => format!("its Bluetooth name {ble_name:?} is not in the model list"),
+    }
+}
+
 /// Non-interactive `add` (when `--mac` is given): no prompts, scriptable. Scans
 /// briefly to read the light's BLE name and identify its model from the catalog,
 /// so driver / profile / CCT range are filled automatically; any explicit flag
-/// overrides the model. Blinks if `blink` is set.
-#[allow(clippy::too_many_arguments)]
+/// overrides the model. Blinks if `blink` is set. The caller has been through
+/// [`AddFlags::check`].
 pub async fn add_noninteractive(
     config_path: &Path,
-    adapter_selector: &str,
-    mac: &str,
-    driver: Option<&str>,
-    profile: Option<&str>,
-    universe: u16,
-    address: u16,
-    name: Option<&str>,
-    cct_min: Option<u8>,
-    cct_max: Option<u8>,
-    blink: bool,
+    cfg: &config::Config,
+    flags: &AddFlags<'_>,
 ) -> Result<()> {
+    let AddFlags { mac, driver, profile, universe, address, name, cct_min, cct_max, blink } = *flags;
     let mac_bytes = parse_mac(mac)?;
 
     // Find the light (if present) to read its advertised name → identify model.
-    let adapter = ble::acquire_adapter(adapter_selector).await?;
-    let peripheral = ble::find_by_mac(&adapter, mac, Duration::from_secs(8)).await.ok();
-    let ble_name = match &peripheral {
-        Some(p) => ble::peripheral_name(p).await,
-        None => {
-            warn!("light not found in scan; can't auto-identify — relying on flags/defaults");
-            String::new()
-        }
+    let adapter = ble::acquire_adapter(&cfg.ble.adapter).await?;
+    let lookup = ble::find_by_mac(&adapter, mac, Duration::from_secs(8)).await;
+    let ble_name = match &lookup {
+        Ok(p) => ble::peripheral_name(p).await,
+        Err(_) => String::new(),
     };
     let model = if ble_name.is_empty() { None } else { Catalog::builtin().identify(&ble_name) };
-    if let Some(m) = model {
-        info!(model = %m.name, rgb = m.supports_rgb, cct = format!("{}-{}", m.cct_min, m.cct_max),
-              driver = %m.driver, "identified model from catalog");
-    }
 
     // Resolve each field: explicit flag > catalog model > safe default.
+    let profile = match (profile, model) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(m)) => m.profile().as_str().to_string(),
+        (None, None) => bail!(
+            "pass --profile, the light's model is not known: {}",
+            why_no_model(lookup.as_ref().err(), &ble_name)
+        ),
+    };
     let driver = driver
         .map(str::to_string)
         .or_else(|| model.map(|m| m.driver.clone()))
         .unwrap_or_else(|| "auto".to_string());
-    if !KNOWN_DRIVERS.contains(&driver.as_str()) {
-        bail!("unknown driver {driver:?}");
-    }
-    let profile = match profile.map(str::to_string).or_else(|| model.map(|m| m.profile().as_str().to_string())) {
-        Some(p) => p,
-        None => bail!("could not identify the light's model (not found / unknown) — pass --profile"),
-    };
-    if Profile::parse(&profile).is_none() {
-        bail!("unknown profile {profile:?}");
+    match model {
+        Some(m) => info!(model = %m.name, rgb = m.supports_rgb, cct = format!("{}-{}", m.cct_min, m.cct_max),
+              driver = %m.driver, "identified model from catalog"),
+        None => warn!(
+            "the light's model is not known, so what the flags leave open gets a default: {}",
+            why_no_model(lookup.as_ref().err(), &ble_name)
+        ),
     }
     let cct_min = cct_min.or_else(|| model.map(|m| m.cct_min)).unwrap_or(config::DEFAULT_CCT_MIN);
     let cct_max = cct_max.or_else(|| model.map(|m| m.cct_max)).unwrap_or(config::DEFAULT_CCT_MAX);
@@ -449,19 +553,19 @@ pub async fn add_noninteractive(
         .or_else(|| (!ble_name.is_empty()).then(|| ble_name.clone()));
 
     if blink {
-        match &peripheral {
-            Some(p) => {
+        match &lookup {
+            Ok(p) => {
                 let drv = Driver::resolve(&driver, Profile::Full, mac_bytes, &ble_name, 2);
-                match ble::connect_and_verify(p).await {
+                match held::connect(p).await {
                     Ok(chars) => {
                         info!("blinking light to identify");
                         blink_to_identify(p, &chars, &drv).await;
-                        let _ = ble::disconnect(p).await;
+                        let_go().await;
                     }
-                    Err(e) => warn!(error = %e, "could not connect to blink; adding anyway"),
+                    Err(e) => warn!(error = %format!("{e:#}"), "could not connect to blink; adding anyway"),
                 }
             }
-            None => warn!("--blink requested but light not found; adding without blinking"),
+            Err(e) => warn!(error = %format!("{e:#}"), "could not blink the light; adding anyway"),
         }
     }
 
@@ -582,14 +686,8 @@ fn stream_timing(hz: Option<f64>, seconds: f64) -> Result<Option<(Duration, Dura
     )))
 }
 
-/// How long the stream loop should sleep after a packet, or `None` to stop.
-///
-/// The loop used to sleep a whole `period` unconditionally, so `--seconds` did
-/// not bound the runtime whenever the packet period was longer than the window:
-/// `--hz 0.001 --seconds 1` sent its one packet and then sat for ~17 minutes.
-/// Clamping the wait to whatever is left of the window makes `--seconds` mean
-/// what it says, and never shortens a normal stream (there, `period` is far
-/// smaller than `remaining` until the very last tick).
+/// How long the stream loop should sleep after a packet, or `None` to stop:
+/// never past the end of `--seconds`, however slow the stream (`--hz 0.001`).
 fn next_send_delay(period: Duration, remaining: Duration) -> Option<Duration> {
     if remaining.is_zero() {
         return None;
@@ -600,14 +698,9 @@ fn next_send_delay(period: Duration, remaining: Duration) -> Option<Duration> {
 /// Pick the destination to send to from everything `--target` resolved to,
 /// **preferring IPv4**.
 ///
-/// Art-Net is an IPv4 protocol (the spec's whole addressing model is 2./10.
-/// IPv4), and the bridge's own default `bind_ip` is the IPv4 wildcard
-/// `0.0.0.0` — so when a name resolves to both families, the v4 address is the
-/// one that can actually reach a listener. This matters for the most obvious
-/// invocation there is: on a dual-stack host `localhost` resolves to `::1`
-/// first, and taking that first result would send every packet somewhere the
-/// default bridge is not listening. An IPv6-only name (or an explicit `::1`)
-/// still works — it is just no longer allowed to shadow a usable v4 address.
+/// Art-Net is an IPv4 protocol and the bridge listens on IPv4 by default, while
+/// `localhost` often resolves to `::1` first, where nothing would be listening.
+/// An IPv6-only name (or an explicit `::1`) works too.
 fn pick_dest(addrs: impl Iterator<Item = std::net::SocketAddr>) -> Option<std::net::SocketAddr> {
     let mut first = None;
     for a in addrs {
@@ -623,12 +716,8 @@ fn pick_dest(addrs: impl Iterator<Item = std::net::SocketAddr>) -> Option<std::n
 /// physical console. One-shot by default; `--hz` streams for `--seconds`.
 /// Channels are placed starting at `address`; earlier channels are zero-padded.
 ///
-/// `--target` is resolved **once**, up front (see [`pick_dest`]), and the sender
-/// socket is bound to the matching address family. Both of those used to be
-/// wrong: the socket was hard-bound to `0.0.0.0:0`, so any IPv6 destination —
-/// including `localhost` on a dual-stack box — failed at `send_to` with a bare
-/// `os error 10047` / `EAFNOSUPPORT`, and a hostname was re-resolved for every
-/// single packet of a stream.
+/// `--target` is resolved once, up front (see [`pick_dest`]), and the sender
+/// socket is bound to the matching address family.
 pub async fn artnet_send(
     target: &str,
     port: u16,
@@ -747,8 +836,8 @@ pub async fn monitor(artnet_cfg: &config::ArtNet) -> Result<()> {
         // Merged output only when it actually changed (steady re-sends would
         // double every packet line) and only with >1 input (with one input the
         // merged view IS the packet just logged above).
-        move |port_address, data, changed| {
-            if multi && changed {
+        move |port_address, data, cause| {
+            if multi && cause.changed() {
                 info!(
                     port = port_address,
                     channels = data.len(),
@@ -782,6 +871,107 @@ async fn blink_to_identify(p: &Peripheral, chars: &ble::NeewerChars, drv: &Drive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn configured(mac: &str, name: Option<&str>) -> LightCfg {
+        LightCfg {
+            mac: mac.into(),
+            name: name.map(str::to_string),
+            driver: "auto".into(),
+            profile: "rgb".into(),
+            universe: 0,
+            address: 1,
+            power_on_connect: true,
+            cct_min: 32,
+            cct_max: 56,
+            cmd_type: 2,
+        }
+    }
+
+    #[test]
+    fn add_does_not_offer_a_light_the_config_has() {
+        // Written by hand, so not spelled the way the scan reports it.
+        let lights = [configured("aa-bb-cc-dd-ee-01", Some("Key light")), configured("AABBCCDDEE02", None)];
+        let found = vec!["AA:BB:CC:DD:EE:03", "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:04"];
+        let (new, known) = skip_configured(found.clone(), &lights, |mac| mac);
+        assert_eq!(new, ["AA:BB:CC:DD:EE:03", "AA:BB:CC:DD:EE:04"]);
+        assert_eq!(known, ["Key light (AA:BB:CC:DD:EE:01)", "AA:BB:CC:DD:EE:02"]);
+        // With no lights configured, everything found is new.
+        assert_eq!(skip_configured(found.clone(), &[], |mac| mac), (found, Vec::new()));
+    }
+
+    #[test]
+    fn add_flags_that_cannot_work_fail_before_the_scan() {
+        let good = AddFlags {
+            mac: "AA:BB:CC:DD:EE:01",
+            driver: Some("classic"),
+            profile: Some("rgb"),
+            universe: 0,
+            address: 1,
+            name: None,
+            cct_min: None,
+            cct_max: None,
+            blink: false,
+        };
+        good.check(&[]).unwrap();
+        for (flags, says) in [
+            (AddFlags { mac: "AA:BB:CC", ..good }, "invalid mac"),
+            (AddFlags { driver: Some("classik"), ..good }, "unknown driver \"classik\""),
+            (AddFlags { profile: Some("RGB"), ..good }, "unknown profile \"RGB\""),
+            (AddFlags { universe: 40_000, ..good }, "universe 40000 out of range"),
+            (AddFlags { address: 0, ..good }, "address 0 out of range"),
+            (AddFlags { address: 511, ..good }, "runs to channel 513"),
+            (AddFlags { cct_min: Some(85), cct_max: Some(25), ..good }, "cct_min 85"),
+        ] {
+            let shown = format!("{:#}", flags.check(&[]).expect_err(says));
+            assert!(shown.contains(says), "{says:?} missing: {shown}");
+        }
+
+        // A light the config has, however it is spelled there.
+        let lights = [configured("aa-bb-cc-dd-ee-01", Some("Key light"))];
+        let shown = format!("{:#}", good.check(&lights).unwrap_err());
+        assert!(shown.contains("Key light (AA:BB:CC:DD:EE:01) is already in the config"), "{shown}");
+        AddFlags { mac: "AA:BB:CC:DD:EE:02", ..good }.check(&lights).unwrap();
+
+        // What only the model can settle is not held against the flags.
+        let open = AddFlags { driver: None, profile: None, ..good };
+        open.check(&[]).unwrap();
+        AddFlags { cct_min: Some(60), ..open }.check(&[]).unwrap();
+        AddFlags { cct_max: Some(27), ..open }.check(&[]).unwrap();
+        AddFlags { address: 511, ..open }.check(&[]).unwrap();
+        // No profile is one channel, so nothing fits on the last.
+        assert!(AddFlags { address: 512, ..open }.check(&[]).is_err());
+        let channels = |p: &&str| Profile::parse(p).unwrap().channel_count();
+        assert_eq!(KNOWN_PROFILES.iter().min_by_key(|p| channels(p)), Some(&"cct"));
+    }
+
+    #[test]
+    fn a_failed_scan_is_not_reported_as_a_missing_light() {
+        let e = anyhow::anyhow!("Resource Not Ready (org.bluez.Error.NotReady)").context("start_scan failed");
+        assert_eq!(why_no_model(Some(&e), ""), "start_scan failed: Resource Not Ready (org.bluez.Error.NotReady)");
+        // A light that was found, but says nothing the list knows.
+        assert!(why_no_model(None, "").contains("no Bluetooth name"));
+        assert!(why_no_model(None, "NW-20240012&00000000").contains("NW-20240012&00000000"));
+    }
+
+    #[test]
+    fn the_model_list_is_not_offered_as_a_file_to_edit() {
+        // It is compiled in; what a user can change is the light's config entry.
+        let footer = models_footer(140);
+        let note = unknown_model_note("NW-12345678&00000000", Path::new("/etc/neewer-bridge/config.toml"));
+        for text in [&footer, &note] {
+            assert!(!text.contains("models.toml"), "{text}");
+        }
+        assert!(note.contains("/etc/neewer-bridge/config.toml"), "{note}");
+        assert!(note.contains("3200-5600K"), "{note}");
+        // The settings it names are the ones an entry takes.
+        let settings = ["driver = \"classic\"", "profile = \"rgb\"", "cct_min = 25", "cct_max = 85", "cmd_type = 1"];
+        for setting in settings {
+            assert!(footer.contains(setting.split(' ').next().unwrap()), "{setting}: {footer}");
+        }
+        let entry = "[[lights]]\nmac = \"AA:BB:CC:DD:EE:FF\"\nuniverse = 0\naddress = 1\n".to_string();
+        let entry = entry + &settings.join("\n");
+        toml::from_str::<config::Config>(&entry).expect("a light entry").validate().unwrap();
+    }
 
     #[test]
     fn stream_timing_rejects_everything_that_would_panic() {
@@ -827,9 +1017,8 @@ mod tests {
         let v6: SocketAddr = "[::1]:6454".parse().unwrap();
         let v4b: SocketAddr = "10.0.0.5:6454".parse().unwrap();
 
-        // The `localhost` case that used to break: getaddrinfo hands back ::1
-        // first, the socket was bound IPv4, and every send_to failed with
-        // EAFNOSUPPORT. The v4 address wins regardless of order.
+        // `localhost`: getaddrinfo hands back ::1 first. The v4 address wins
+        // regardless of order.
         assert_eq!(pick_dest([v6, v4].into_iter()), Some(v4));
         assert_eq!(pick_dest([v4, v6].into_iter()), Some(v4));
         // Ties among v4 keep resolution order.
@@ -887,8 +1076,7 @@ mod tests {
         assert_eq!(next_send_delay(ms(25), Duration::from_secs(2)), Some(ms(25)));
         // The last tick is clipped to the window instead of overshooting it.
         assert_eq!(next_send_delay(ms(25), ms(10)), Some(ms(10)));
-        // The pathological case: a period longer than the whole window used to
-        // make `--seconds 1 --hz 0.001` sit for ~17 minutes after its one packet.
+        // A period longer than the whole window, as in `--seconds 1 --hz 0.001`.
         assert_eq!(
             next_send_delay(Duration::from_secs(1000), Duration::from_secs(1)),
             Some(Duration::from_secs(1))
@@ -899,8 +1087,7 @@ mod tests {
 
     #[test]
     fn dmx_payload_rejects_patches_past_the_universe() {
-        // These used to be encoded, truncated to 512 on the wire, and reported
-        // as a successful send — the channel values silently went nowhere.
+        // Past channel 512 there is nowhere for a value to go.
         assert!(dmx_payload(513, &[1]).is_err());
         assert!(dmx_payload(0, &[1]).is_err());
         assert!(dmx_payload(511, &[1, 2, 3]).is_err()); // runs to 513

@@ -1,6 +1,6 @@
 [package]
 name = "neewer-bridge"
-version = "1.11.2"
+version = "1.12.0"
 edition = "2021"
 description = "ArtNet (DMX-over-UDP) to Neewer Bluetooth light control bridge"
 license = "MIT"
@@ -24,8 +24,8 @@ name = "neewer_bridge"
 path = "src/lib.rs"
 
 [dependencies]
-# Async runtime
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "net", "io-std", "io-util"] }
+# Async runtime (1.53.3 is the first with `AsyncFd::register`)
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "net", "io-std", "io-util"] }
 futures = "0.3"
 # Cross-platform BLE (WinRT / BlueZ / CoreBluetooth)
 btleplug = "0.11"
@@ -51,6 +51,10 @@ dbus = "0.9"
 # packet counters, which only an ioctl on a raw HCI socket can reach. Also
 # already in the tree, through tokio.
 libc = "0.2"
+
+[dev-dependencies]
+# Pausing the clock, so a test can run days of waiting at once (clock.rs).
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = true

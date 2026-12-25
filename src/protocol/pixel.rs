@@ -83,16 +83,11 @@ pub const MAX_EFFECT_DATA: usize = u8::MAX as usize - 6;
 /// frame. `LEN = 6 + effect_data.len()` (MAC bytes + the effect-data bytes),
 /// matching NEEWER Studio's own captured frames.
 ///
-/// Over-long `effect_data` is **clamped** to [`MAX_EFFECT_DATA`], for exactly the
-/// reason [`super::ota::block_frame`] clamps a block and [`super::ota::Header::frame`]
-/// truncates its name: LEN must equal the true payload count on these two-chip
-/// fixtures — the radio→LED-MCU UART reassembler reframes by that byte, not by ATT
-/// boundaries — and the raw cast used to wrap silently (83 palette blocks declared
-/// LEN 1 for a 257-byte payload), producing a frame the fixture mis-frames or drops
-/// with no error anywhere. A clamped frame is at worst a short palette, which the
-/// firmware renders. Callers in this crate cap at 8 blocks so the path is
-/// unreachable; the clamp keeps it unreachable for any future caller of the public
-/// [`palette`] / [`raw_frame`] API too.
+/// Over-long `effect_data` is **clamped** to [`MAX_EFFECT_DATA`], as
+/// [`super::ota::block_frame`] clamps a block: LEN must equal the true payload
+/// count, because the fixture's reassembler goes by it. A clamped frame is at
+/// worst a short palette, which the firmware renders. Nothing here sends more
+/// than 8 blocks.
 fn frame(mac: [u8; 6], effect_data: &[u8]) -> Vec<u8> {
     // Clamp first, then assert the post-condition — the same shape as
     // `ota::block_frame`. After the clamp `6 + len` is <= 255, so the cast below

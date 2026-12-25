@@ -1,32 +1,24 @@
-//! Discovery-scan coordination.
+//! Discovery scanning, and the count of who is connected.
 //!
-//! btleplug only discovers peripherals while a scan is active, so the bridge
-//! needs a scan running whenever a configured light is absent — at startup, for
-//! a powered-off fixture, or after a link drops. But a *continuous* scan on a
-//! cheap USB controller (e.g. the Realtek RTL8761BU on the test rig) competes
-//! with the active connections for the radio and makes the kernel log
-//! `LE Set Scan Enable` timeouts (`hci0: Opcode 0x2042 … tx timeout /
-//! start background scanning failed: -110`).
+//! A light the platform does not list has to be found by a scan. Scanning
+//! competes with the connections for the radio, and on a cheap USB adapter a
+//! permanent scan makes them drop, so one coordinator scans for the whole
+//! bridge: only while a light needs it, and then in bursts (`scan_window_secs`
+//! on, `scan_pause_secs` off).
 //!
-//! So rather than one always-on scan, a single coordinator task scans **only
-//! while at least one light needs discovery**, and even then in **duty-cycled
-//! bursts** (`scan_window_secs` on, `scan_pause_secs` off) instead of
-//! continuously. When every light is connected the adapter isn't scanning at
-//! all. A light that's deliberately left off for days therefore does NOT cause a
-//! constant scan — it's polled in brief periodic bursts until it returns.
+//! A light holds a [`SearchGuard`] while it is not connected. Most of the time
+//! that is a slow one: a light the platform still lists is connected to
+//! directly, and one that has been missing for an hour can wait a minute more.
+//! Even then a burst runs now and again, because it is also what powers on an
+//! adapter somebody turned off, and how the controller checks tell a deaf
+//! controller from a quiet one (`controller.rs`). With no light connected there
+//! is nothing to spare, and the slow ones get the configured pace too.
 //!
-//! Each [`crate::light::LightActor`] holds a [`SearchGuard`] for exactly as long
-//! as it is disconnected (from the top of a (re)connect attempt until it is
-//! connected). The coordinator watches the count of outstanding guards.
-//!
-//! A scan that cannot be started at all is the one thing no light can work
-//! around — every missing light waits on discovery — so a run of failed starts
-//! lasting [`SCAN_BLOCKED_AFTER`] while a light is waiting is escalated to the
-//! fleet-wide recovery gate (`recovery.rs`), which may power-cycle the adapter
-//! (and, in `auto`, restart bluetoothd) as `[ble] stale_link_recovery` allows.
+//! A scan that cannot be started for [`SCAN_BLOCKED_AFTER`] while a light waits
+//! goes to `recovery.rs`: no light can work around that.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use btleplug::platform::Adapter;
@@ -34,344 +26,544 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
-use crate::ble;
-use crate::recovery::{Outcome, Problem, StaleLinkRecovery};
+use crate::logging::{one_line, Repeats};
+use crate::recovery::{Outcome, Problem, Recovery, Request, ASK_WITHIN};
+use crate::{ble, clock};
 
-/// Safety re-check cadence for the idle wait — a backstop in case a wakeup is
-/// ever missed. The `Notify` makes the common case react instantly; this just
-/// bounds the worst case.
+/// How often the idle coordinator looks again by itself, in case a wake-up is
+/// ever missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(5);
-
-/// How long every attempt to start a discovery scan may fail, while a light is
-/// waiting to be discovered, before the coordinator asks the recovery gate to
-/// reset the adapter. About eight failed bursts at the default pause: long
-/// enough that a transient refusal (or a bluetoothd restart) never triggers it,
-/// short next to the hours a wedged controller would otherwise sit unnoticed.
+/// How long scans may fail to start, while a light is waiting, before recovery
+/// is asked. Longer than a bluetoothd restart takes.
 pub const SCAN_BLOCKED_AFTER: Duration = Duration::from_secs(120);
+/// The least pause between bursts while nobody is in a hurry.
+const SLOW_PAUSE: Duration = Duration::from_secs(60);
+/// How long somebody who is not in a hurry waits for the first burst. A light
+/// that drops is normally back by then, without a scan getting in its way.
+const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Two failed scan starts further apart than [`streak_gap`] belong to different
-/// runs: nothing needed discovery in between. Deliberately NOT "the coordinator
-/// went idle": with an adapter that cannot scan, lights whose device records
-/// survive fail to connect at once and sit out their backoff, so the count of
-/// searching lights touches zero between attempts — seen on the rig, where
-/// resetting on idle kept the run from ever reaching the limit unless some
-/// light was missing for good.
-const MIN_STREAK_GAP: Duration = Duration::from_secs(60);
+/// A session this long has carried data. BlueZ can report a light ready that
+/// has not sent a byte, and then ends the link within half a minute.
+pub const CARRIED_DATA: Duration = Duration::from_secs(60);
 
-/// The gap that splits runs, for a coordinator that retries a failed start
-/// every `retry`: three retries' worth, and never under [`MIN_STREAK_GAP`]
-/// (`scan_pause_secs` has no upper bound, and a fixed gap shorter than the
-/// retry interval would make every failure a run of its own). Pure.
-fn streak_gap(retry: Duration) -> Duration {
-    retry.saturating_mul(3).max(MIN_STREAK_GAP)
+/// How soon a [`SearchGuard`]'s holder needs its light found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hurry {
+    /// At the configured pace.
+    Yes,
+    /// Whenever; see [`SLOW_PAUSE`].
+    No,
 }
 
-/// Bookkeeping for a run of failed scan starts.
+/// How long discovery has been running in total, ever.
 #[derive(Debug, Default)]
-struct Blocked {
-    /// When the current run of failed starts began.
+struct ScanTime {
+    finished: Duration,
     since: Option<Instant>,
-    /// The most recent failed start.
-    last: Option<Instant>,
-    /// Recovery has done all it may for this run (the ladder is exhausted, or
-    /// recovery is off): don't ask again until a scan has started — repeating
-    /// it would power-cycle the adapter, dropping every connected light, every
-    /// couple of minutes for a fault it has already failed to clear.
-    spent: bool,
-    /// The escalation has been announced for this run (it is retried quietly
-    /// while the gate is rate-limited).
-    announced: bool,
 }
 
-impl Blocked {
-    /// Record a failed start at `now`; one more than `gap` after the previous
-    /// failure begins a new run. Returns when the current run began. Pure.
-    fn failed(&mut self, now: Instant, gap: Duration) -> Instant {
-        if self.last.is_some_and(|l| now.saturating_duration_since(l) > gap) {
-            *self = Blocked::default();
-        }
-        self.last = Some(now);
-        *self.since.get_or_insert(now)
-    }
-
-    /// A scan started: end the run. Returns how long it lasted if it is one
-    /// that was still going (the warnings it logged are owed a release line).
-    fn started(&mut self, now: Instant, gap: Duration) -> Option<Duration> {
-        let ongoing = self.last.is_some_and(|l| now.saturating_duration_since(l) <= gap);
-        let lasted = self.since.filter(|_| ongoing).map(|t| now.saturating_duration_since(t));
-        *self = Blocked::default();
-        lasted
-    }
-}
-
-/// Whether the current run of failed starts is due for recovery. Pure.
-fn recovery_due(blocked: &Blocked, now: Instant, after: Duration) -> bool {
-    !blocked.spent && blocked.since.is_some_and(|t| now.saturating_duration_since(t) >= after)
-}
-
-/// Can a discovery scan be started right now? Tried the way a burst tries it
-/// (and clears a stale scan session before the one retry); a scan that does
-/// start is stopped again at once — this is a check, not a burst.
-async fn scan_blocked(adapter: &Adapter) -> bool {
-    for attempt in 0..2 {
-        if ble::start_scan(adapter).await.is_ok() {
-            let _ = ble::stop_scan(adapter).await;
-            return false;
-        }
-        if attempt == 0 {
-            let _ = ble::stop_scan(adapter).await;
-        }
-    }
-    true
-}
-
-/// Shared discovery-need accounting between the light actors and the scan task.
-///
-/// It also counts live sessions ([`SessionGuard`]s), for the service status
-/// line. That is a separate count on purpose: "not searching" is not
-/// "connected" — a light sitting out its reconnect backoff, or parked on a
-/// stale device record, has released its search request too.
+/// Who needs a scan, who is connected, and how long scans have run. Shared by
+/// the light actors, the scan task and everything that reports on them.
+#[derive(Debug)]
 pub struct ScanCoordinator {
-    /// Number of lights currently needing discovery (outstanding [`SearchGuard`]s).
-    searching: AtomicUsize,
-    /// Pulsed whenever `searching` changes, so the coordinator reacts promptly.
+    /// Outstanding [`SearchGuard`]s, by [`Hurry`].
+    hurried: AtomicUsize,
+    patient: AtomicUsize,
+    /// Pulsed when either changes.
     changed: Notify,
-    /// Number of lights with a live session (outstanding [`SessionGuard`]s).
+    /// Outstanding [`SessionGuard`]s. Not "nobody is searching": a light
+    /// parked on a stale record is neither searching nor connected.
     connected: AtomicUsize,
+    /// When the last session that carried data ended, or the run began.
+    dark_from: Mutex<Instant>,
+    scanned: Mutex<ScanTime>,
+    /// The longest time from one whole burst to the next.
+    longest_round: OnceLock<Duration>,
 }
 
 impl ScanCoordinator {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            searching: AtomicUsize::new(0),
+            hurried: AtomicUsize::new(0),
+            patient: AtomicUsize::new(0),
             changed: Notify::new(),
             connected: AtomicUsize::new(0),
+            dark_from: Mutex::new(clock::now()),
+            scanned: Mutex::default(),
+            longest_round: OnceLock::new(),
         })
     }
 
-    /// Register a live session until the returned guard is dropped.
-    pub fn begin_session(self: &Arc<Self>) -> SessionGuard {
-        self.connected.fetch_add(1, Ordering::SeqCst);
-        SessionGuard { coord: Arc::clone(self) }
+    /// Scan in bursts, at the configured pace, until the guard is dropped.
+    pub fn begin_search(self: &Arc<Self>) -> SearchGuard {
+        self.search(Hurry::Yes)
     }
 
-    /// How many lights have a live session right now.
+    /// The same at a pace of the caller's choosing.
+    pub fn search(self: &Arc<Self>, hurry: Hurry) -> SearchGuard {
+        self.waiting(hurry).fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_one();
+        SearchGuard { coord: Arc::clone(self), hurry }
+    }
+
+    /// The longest time from one whole burst to the next: how long a light that
+    /// is there can go unheard for no reason of its own.
+    pub fn longest_round(&self) -> Duration {
+        self.longest_round.get().copied().unwrap_or(SLOW_PAUSE)
+    }
+
+    fn waiting(&self, hurry: Hurry) -> &AtomicUsize {
+        match hurry {
+            Hurry::Yes => &self.hurried,
+            Hurry::No => &self.patient,
+        }
+    }
+
+    /// How many need a scan at the configured pace.
+    fn hurried(&self) -> usize {
+        self.hurried.load(Ordering::SeqCst)
+    }
+
+    fn patient(&self) -> usize {
+        self.patient.load(Ordering::SeqCst)
+    }
+
+    /// How many need a scan at all.
+    pub fn searching(&self) -> usize {
+        self.hurried() + self.patient()
+    }
+
+    /// Count a live session until the guard is dropped.
+    pub fn begin_session(self: &Arc<Self>) -> SessionGuard {
+        self.connected.fetch_add(1, Ordering::SeqCst);
+        SessionGuard { coord: Arc::clone(self), began: clock::now() }
+    }
+
+    /// How many lights have a live session.
     pub fn connected(&self) -> usize {
         self.connected.load(Ordering::SeqCst)
     }
 
-    /// Register that the caller needs the scan running until the returned guard
-    /// is dropped (i.e. until it has connected).
-    pub fn begin_search(self: &Arc<Self>) -> SearchGuard {
-        self.searching.fetch_add(1, Ordering::SeqCst);
-        self.changed.notify_one();
-        SearchGuard { coord: Arc::clone(self) }
+    /// How long no light has had one worth the name ([`CARRIED_DATA`]), in this
+    /// run.
+    pub fn dark_for(&self, now: Instant) -> Duration {
+        let from = *self.dark_from.lock().unwrap_or_else(|p| p.into_inner());
+        if self.connected() > 0 { Duration::ZERO } else { now.saturating_duration_since(from) }
     }
 
-    /// How many lights currently need discovery.
-    pub fn searching(&self) -> usize {
-        self.searching.load(Ordering::SeqCst)
+    /// How long discovery has been running in total. Only differences mean
+    /// anything.
+    pub fn scanned(&self, now: Instant) -> Duration {
+        let t = self.scan_time();
+        t.finished + t.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 
-    fn end_search(&self) {
-        self.searching.fetch_sub(1, Ordering::SeqCst);
-        self.changed.notify_one();
+    fn scan_time(&self) -> std::sync::MutexGuard<'_, ScanTime> {
+        self.scanned.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn scanning(&self, on: bool, now: Instant) {
+        let mut t = self.scan_time();
+        if let Some(since) = t.since.take() {
+            t.finished += now.saturating_duration_since(since);
+        }
+        t.since = on.then_some(now);
+    }
+
+    /// How long to leave between bursts now, `pause` being the configured one.
+    fn pause(&self, pause: Duration) -> Duration {
+        if self.hurried() > 0 || self.connected() == 0 {
+            pause
+        } else {
+            pause.max(SLOW_PAUSE)
+        }
+    }
+
+    /// Wait out a burst of `window`; returns whether it ran all of it. Cut
+    /// short once everybody who was in a hurry has what they need, so that the
+    /// scan does not compete with the connection that comes next, unless it has
+    /// to be a `whole` one.
+    async fn burst(&self, window: Duration, whole: bool) -> bool {
+        let hurried = self.hurried() > 0;
+        let over = tokio::time::sleep(window);
+        tokio::pin!(over);
+        loop {
+            tokio::select! {
+                _ = &mut over => return true,
+                _ = self.changed.notified() => {
+                    if self.searching() == 0 || (hurried && !whole && self.hurried() == 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait until the next burst is due. Bursts keep their distance from the
+    /// last one, whoever comes and goes in between. `waiting_since` says since
+    /// when there has been somebody to scan for.
+    async fn next_burst(&self, last_ended: Option<Instant>, waiting_since: &mut Option<Instant>, pause: Duration) {
+        loop {
+            let now = clock::now();
+            let wait = if self.searching() == 0 {
+                *waiting_since = None;
+                IDLE_RECHECK
+            } else {
+                let waited = now.saturating_duration_since(*waiting_since.get_or_insert(now));
+                let patience = if self.hurried() > 0 { Duration::ZERO } else { PATIENCE };
+                let since_last = last_ended.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+                let left = self.pause(pause).saturating_sub(since_last).max(patience.saturating_sub(waited));
+                if left.is_zero() {
+                    return;
+                }
+                left
+            };
+            let _ = timeout(wait, self.changed.notified()).await;
+        }
     }
 }
 
-/// Held by an actor while it is disconnected; dropping it (on connect) decrements
-/// the outstanding-search count.
+/// Held by whoever needs a light found; see [`ScanCoordinator::search`].
+#[derive(Debug)]
 pub struct SearchGuard {
     coord: Arc<ScanCoordinator>,
+    hurry: Hurry,
+}
+
+impl SearchGuard {
+    /// Change how soon the light is needed.
+    pub fn set(&mut self, hurry: Hurry) {
+        if self.hurry != hurry {
+            self.coord.waiting(hurry).fetch_add(1, Ordering::SeqCst);
+            self.coord.waiting(self.hurry).fetch_sub(1, Ordering::SeqCst);
+            self.hurry = hurry;
+            self.coord.changed.notify_one();
+        }
+    }
 }
 
 impl Drop for SearchGuard {
     fn drop(&mut self) {
-        self.coord.end_search();
+        self.coord.waiting(self.hurry).fetch_sub(1, Ordering::SeqCst);
+        self.coord.changed.notify_one();
     }
 }
 
-/// Held by an actor for the length of a session; dropping it — on every way a
-/// session can end, including the task being aborted — decrements the count.
+/// Held for the length of a session. Dropped on every way one can end, an
+/// aborted task included.
+#[derive(Debug)]
 pub struct SessionGuard {
     coord: Arc<ScanCoordinator>,
+    began: Instant,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
+        let now = clock::now();
+        if now.saturating_duration_since(self.began) >= CARRIED_DATA {
+            *self.coord.dark_from.lock().unwrap_or_else(|p| p.into_inner()) = now;
+        }
         self.coord.connected.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Run the scan coordinator forever. Scans only while lights need discovery, in
-/// `window`-on / `pause`-off bursts. `pause == 0` ⇒ continuous while searching
-/// (but still off once every light is connected). A scan that stays impossible
-/// to start is handed to `recovery` (see [`SCAN_BLOCKED_AFTER`]).
+/// A run of scans that failed to start.
+#[derive(Debug, Default)]
+struct Blocked {
+    since: Option<Instant>,
+    last: Option<Instant>,
+    /// Recovery is not asked again before this.
+    ask_at: Option<Instant>,
+}
+
+impl Blocked {
+    /// A start tried at `began` failed at `now`. One tried more than `gap` after
+    /// the last failure is a new run: nothing needed a scan in between. Pure.
+    fn failed(&mut self, began: Instant, now: Instant, gap: Duration) {
+        if self.last.is_some_and(|l| began.saturating_duration_since(l) > gap) {
+            *self = Self::default();
+        }
+        self.last = Some(now);
+        self.since.get_or_insert(now);
+    }
+
+    /// Since when the run has lasted, if recovery should be asked now. Pure.
+    fn recovery_due(&self, now: Instant) -> Option<Instant> {
+        let since = self.since?;
+        let due = self.ask_at.unwrap_or(since + SCAN_BLOCKED_AFTER);
+        (now >= due).then_some(since)
+    }
+}
+
+/// The scanner's own way to reach the platform, so the loop can be tested
+/// without an adapter.
+trait Radio: Send + Sync {
+    fn start(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+    fn stop(&self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl Radio for Adapter {
+    async fn start(&self) -> anyhow::Result<()> {
+        ble::start_scan(self).await
+    }
+
+    async fn stop(&self) {
+        let _ = ble::stop_scan(self).await;
+    }
+}
+
+/// Start a scan. If one is somehow running already (a stop that did not take,
+/// a stale one in the platform library) every start is refused until it is
+/// stopped, so on a refusal: stop, and try once more.
+async fn start_clean(radio: &impl Radio) -> anyhow::Result<()> {
+    if radio.start().await.is_ok() {
+        return Ok(());
+    }
+    radio.stop().await;
+    radio.start().await
+}
+
+/// Scan for whoever needs it, for ever: `window` on, `pause` off (`pause` = 0
+/// is a permanent scan while a light is in a hurry).
 pub async fn run(
     adapter: Adapter,
     coord: Arc<ScanCoordinator>,
     window: Duration,
     pause: Duration,
-    recovery: Arc<StaleLinkRecovery>,
+    recovery: Arc<Recovery>,
 ) {
-    let mut blocked = Blocked::default();
-    // How long to wait before retrying a scan that failed to start.
+    scan_loop(adapter, coord, window, pause, recovery).await
+}
+
+async fn scan_loop(
+    radio: impl Radio,
+    coord: Arc<ScanCoordinator>,
+    window: Duration,
+    pause: Duration,
+    recovery: Arc<Recovery>,
+) {
+    // Between tries while a scan cannot be started.
     let retry = pause.max(IDLE_RECHECK);
-    let gap = streak_gap(retry);
+    // Failures this far apart belong to different runs. Not "nobody needed a
+    // scan in between": with an adapter that cannot scan, that comes and goes.
+    let gap = retry.saturating_mul(3).max(Duration::from_secs(60));
+    let slow = pause.max(SLOW_PAUSE);
+    let _ = coord.longest_round.set(slow.saturating_add(window));
+    let mut blocked = Blocked::default();
+    let mut refusals = Repeats::default();
+    let mut last_ended: Option<Instant> = None;
+    let mut last_whole: Option<Instant> = None;
+    let mut waiting_since = None;
+    // The last start failed and somebody still waits: how patiently does not
+    // matter then.
+    let mut again = false;
     loop {
-        // Idle whenever every light is connected — no scanning at all. Each burst
-        // below stops its own scan, so nothing is left running here.
-        if coord.searching() == 0 {
-            let _ = timeout(IDLE_RECHECK, coord.changed.notified()).await;
-            continue;
+        if !std::mem::take(&mut again) {
+            coord.next_burst(last_ended, &mut waiting_since, pause).await;
         }
-
-        // At least one light needs discovery: one scan burst.
-        //
-        // If a scan session is somehow already active — ours, left behind by a
-        // `stop_scan` that didn't take, or a stale one in the BLE backend —
-        // BlueZ answers `Operation already in progress` and this used to just
-        // warn and retry, forever: the coordinator could NEVER get back in
-        // sync, so the adapter sat scanning continuously (the exact load this
-        // whole module exists to prevent on a cheap controller) while the log
-        // took ~4 warnings a minute indefinitely, each one saying "will retry"
-        // as though it were transient.
-        //
-        // HARDWARE-PROVEN on the test rig (2026-08-26), where a live bridge had
-        // been in that state for 15+ hours with zero successful discoveries: a
-        // 4-call probe showed start_scan #1 OK, #2/#3/#4 `Operation already in
-        // progress`, then ONE `stop_scan` → the next `start_scan` OK. So clear
-        // it and retry once before giving up on this burst.
-        let mut started = ble::start_scan(&adapter).await;
-        if started.is_err() {
-            let _ = ble::stop_scan(&adapter).await;
-            started = ble::start_scan(&adapter).await;
-            if started.is_ok() {
-                info!("discovery scan recovered by clearing a stale scan session");
+        let began = clock::now();
+        if let Err(e) = start_clean(&radio).await {
+            let now = clock::now();
+            blocked.failed(began, now, gap);
+            let error = one_line(&e);
+            match refusals.due(&error, now) {
+                Some(unlogged) => warn!(error = %error, unlogged, "a discovery scan failed to start; trying again"),
+                None => debug!(error = %error, "a discovery scan failed to start again"),
             }
-        }
-        if let Err(e) = started {
-            // `{e:#}` prints the anyhow CHAIN. Plain `%e` showed only the
-            // context — "start_scan failed (check Bluetooth permissions /
-            // adapter power)" — and hid the actual cause, which is why the live
-            // failure above needed a hardware session to diagnose at all.
-            warn!(error = %format!("{e:#}"), "discovery scan failed to start; will retry");
-            let now = Instant::now();
-            let since = blocked.failed(now, gap);
-            if recovery_due(&blocked, now, SCAN_BLOCKED_AFTER) {
-                if !blocked.announced {
-                    blocked.announced = true;
-                    error!(
-                        failing_secs = now.saturating_duration_since(since).as_secs(),
-                        searching = coord.searching(),
-                        "discovery scans have not been able to start while a light is waiting — \
-                         no missing light can be found"
-                    );
-                }
-                let a = &adapter;
-                match recovery.recover(Problem::ScanBlocked, "discovery scan", move |_| scan_blocked(a)).await {
-                    Outcome::AlreadyClear => {
-                        info!("discovery scan started on the re-check; carrying on");
-                        blocked = Blocked::default();
-                        continue;
-                    }
-                    Outcome::Cleared(step) => {
-                        info!(step = %step, "discovery scan unblocked by recovery");
-                        blocked = Blocked::default();
-                        continue;
-                    }
-                    Outcome::StillStale => {
-                        blocked.spent = true;
-                        error!(
-                            "discovery scans still cannot start after every permitted recovery step — \
-                             no missing light can be found until this clears (check the adapter: \
-                             `bluetoothctl show`, `dmesg`)"
-                        );
-                    }
-                    // A step ran moments ago (for a stale record, most likely):
-                    // ask again on a later failure, once one is due.
-                    Outcome::RateLimited => debug!("discovery scan recovery is rate-limited; will ask again"),
-                    Outcome::Disabled => {
-                        blocked.spent = true;
-                        warn!(
-                            "discovery scans cannot start, and stale_link_recovery = \"off\" — not \
-                             touching the adapter; reset it by hand (`bluetoothctl power off`, then \
-                             `power on`) or restart bluetoothd"
-                        );
-                    }
+            if let Some(since) = blocked.recovery_due(now) {
+                // While another problem's reset is being judged, go on trying:
+                // it may take a scan to see that it has helped.
+                if !recovery.is_busy() && unblock(&radio, &coord, &recovery, &mut blocked, since).await {
+                    refusals.clear();
+                    last_ended = None;
+                    continue;
                 }
             }
-            // A plain sleep, not `wait`: `wait` returns the moment the count of
-            // searching lights touches zero, and lights whose connects fail at
-            // once (the adapter cannot scan, but their records survive) take
-            // the count through zero every few seconds — which made a scan that
-            // cannot start retry, and warn, about once a second instead of once
-            // per pause (measured on the rig: 29 attempts in 40 s).
+            blocked.last = Some(clock::now());
+            // Not `next_burst`: whoever is searching may give up and start over
+            // every few seconds here, and each would be another try.
             tokio::time::sleep(retry).await;
+            last_ended = None;
+            again = coord.searching() > 0;
             continue;
         }
-        // The release line for the warnings above.
-        if let Some(lasted) = blocked.started(Instant::now(), gap) {
-            info!(after_secs = lasted.as_secs(), "discovery scan started again");
+        if let Some(since) = std::mem::take(&mut blocked).since {
+            refusals.clear();
+            info!(after_secs = clock::now().saturating_duration_since(since).as_secs(), "discovery scans start again");
         }
-        debug!(searching = coord.searching(), secs = window.as_secs(), "discovery scan burst: on");
-        wait(&coord, window).await;
-        let _ = ble::stop_scan(&adapter).await;
-        debug!("discovery scan burst: off");
-
-        // Duty-cycle pause with the scan OFF before the next burst (skipped when
-        // continuous, i.e. pause == 0, or once everything has connected).
-        if !pause.is_zero() && coord.searching() > 0 {
-            wait(&coord, pause).await;
+        coord.scanning(true, clock::now());
+        debug!(searching = coord.searching(), hurried = coord.hurried(), "discovery scan: on");
+        // Those in no hurry need a whole one now and then, however often the
+        // others have theirs cut short.
+        let whole = coord.patient() > 0
+            && last_whole.is_none_or(|t| clock::now().saturating_duration_since(t) >= slow);
+        let ran_whole = coord.burst(window, whole).await;
+        radio.stop().await;
+        let now = clock::now();
+        coord.scanning(false, now);
+        debug!("discovery scan: off");
+        last_ended = Some(now);
+        if ran_whole {
+            last_whole = Some(now);
         }
     }
 }
 
-/// Sleep for `dur`, returning early if every light connects (searching → 0) in
-/// the meantime so the coordinator can stop scanning promptly.
-async fn wait(coord: &Arc<ScanCoordinator>, dur: Duration) {
-    let deadline = tokio::time::sleep(dur);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => return,
-            _ = coord.changed.notified() => {
-                if coord.searching() == 0 {
-                    return;
-                }
+/// Scans have not started for a while: ask for a reset. Returns whether they
+/// start again.
+async fn unblock(
+    radio: &impl Radio,
+    coord: &ScanCoordinator,
+    recovery: &Recovery,
+    blocked: &mut Blocked,
+    since: Instant,
+) -> bool {
+    if blocked.ask_at.is_none() {
+        error!(
+            failing_secs = clock::now().saturating_duration_since(since).as_secs(),
+            searching = coord.searching(),
+            "discovery scans have not been able to start while a light is waiting — no missing \
+             light can be found"
+        );
+    }
+    let still_blocked = |_| async {
+        let started = start_clean(radio).await.is_ok();
+        if started {
+            radio.stop().await;
+        }
+        !started
+    };
+    let request = Request { problem: Problem::ScanBlocked, subject: "discovery scan", since };
+    let outcome = recovery.recover(request, still_blocked).await;
+    let now = clock::now();
+    let (first, wait) = (blocked.ask_at.is_none(), IDLE_RECHECK);
+    match outcome {
+        Outcome::AlreadyClear | Outcome::Cleared(_) => {
+            info!(blocked_secs = now.saturating_duration_since(since).as_secs(), "discovery scans start again");
+            *blocked = Blocked::default();
+            return true;
+        }
+        Outcome::StillBad | Outcome::CouldNotRun => {
+            error!(
+                "discovery scans still cannot start; the bridge will try again later (check the \
+                 adapter: `bluetoothctl show`, `dmesg`)"
+            );
+            blocked.ask_at = Some(now + wait);
+        }
+        Outcome::NotDue(left) => {
+            if first {
+                info!(wait_secs = left.as_secs(), "the next reset is not due yet");
             }
+            blocked.ask_at = Some(now + left.min(ASK_WITHIN).max(wait));
+        }
+        Outcome::Disabled => {
+            if first {
+                warn!(
+                    "stale_link_recovery = \"off\", so the adapter is left alone; reset it by hand \
+                     (`bluetoothctl power off`, then `power on`) or restart bluetoothd"
+                );
+            }
+            blocked.ask_at = Some(now + Repeats::EVERY);
         }
     }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::RecoveryMode;
+
+    const SEC: Duration = Duration::from_secs(1);
+    const WINDOW: Duration = Duration::from_secs(8);
+    const PAUSE: Duration = Duration::from_secs(15);
+
+    /// A radio that writes down when scans started and stopped.
+    #[derive(Clone, Default)]
+    struct FakeRadio(Arc<Mutex<RadioLog>>);
+
+    #[derive(Default)]
+    struct RadioLog {
+        on: bool,
+        /// While this is set starts fail, each after so long.
+        failing: Option<Duration>,
+        starts: Vec<Instant>,
+        tries: usize,
+        on_for: Vec<Duration>,
+    }
+
+    impl Radio for FakeRadio {
+        async fn start(&self) -> anyhow::Result<()> {
+            let failing = {
+                let mut log = self.0.lock().unwrap();
+                log.tries += 1;
+                log.failing
+            };
+            if let Some(after) = failing {
+                tokio::time::sleep(after).await;
+                anyhow::bail!("org.bluez.Error.NotReady");
+            }
+            let mut log = self.0.lock().unwrap();
+            anyhow::ensure!(!log.on, "Operation already in progress");
+            log.on = true;
+            log.starts.push(clock::now());
+            Ok(())
+        }
+
+        async fn stop(&self) {
+            let mut log = self.0.lock().unwrap();
+            if std::mem::take(&mut log.on) {
+                let started = *log.starts.last().unwrap();
+                log.on_for.push(clock::now() - started);
+            }
+        }
+    }
+
+    impl FakeRadio {
+        fn starts(&self) -> usize {
+            self.0.lock().unwrap().starts.len()
+        }
+
+        fn is_on(&self) -> bool {
+            self.0.lock().unwrap().on
+        }
+
+        fn fail(&self, after: Option<Duration>) {
+            self.0.lock().unwrap().failing = after;
+        }
+    }
+
+    fn scanner(mode: RecoveryMode) -> (FakeRadio, Arc<ScanCoordinator>, tokio::task::JoinHandle<()>) {
+        let (radio, coord) = (FakeRadio::default(), ScanCoordinator::new());
+        let recovery =
+            Arc::new(Recovery::new(mode, "hci0".into(), Default::default(), coord.clone(), Default::default()));
+        let task = tokio::spawn(scan_loop(radio.clone(), coord.clone(), WINDOW, PAUSE, recovery));
+        (radio, coord, task)
+    }
 
     #[test]
-    fn guard_counts_track_searchers() {
+    fn guards_count_who_needs_a_scan_and_how_soon() {
         let c = ScanCoordinator::new();
-        assert_eq!(c.searching(), 0);
-        let g1 = c.begin_search();
-        assert_eq!(c.searching(), 1);
-        let g2 = c.begin_search();
-        assert_eq!(c.searching(), 2);
-        drop(g1);
-        assert_eq!(c.searching(), 1);
-        drop(g2);
-        assert_eq!(c.searching(), 0);
+        assert_eq!((c.searching(), c.hurried()), (0, 0));
+        let a = c.begin_search();
+        let mut b = c.search(Hurry::No);
+        assert_eq!((c.searching(), c.hurried()), (2, 1));
+        b.set(Hurry::Yes);
+        b.set(Hurry::Yes);
+        assert_eq!((c.searching(), c.hurried()), (2, 2));
+        b.set(Hurry::No);
+        drop(a);
+        assert_eq!((c.searching(), c.hurried()), (1, 0));
+        drop(b);
+        assert_eq!((c.searching(), c.hurried()), (0, 0));
     }
 
     #[tokio::test]
-    async fn session_count_is_separate_from_search_count_and_survives_an_abort() {
+    async fn sessions_are_counted_apart_and_an_aborted_one_is_not_left_behind() {
         let c = ScanCoordinator::new();
         let session = c.begin_session();
         assert_eq!((c.connected(), c.searching()), (1, 0));
         drop(session);
-        assert_eq!(c.connected(), 0);
-
-        // An actor aborted mid-session (bridge shutdown / restart) must not
-        // leave a phantom "connected" light behind in the status line.
         let held = c.clone();
         let task = tokio::spawn(async move {
             let _session = held.begin_session();
@@ -385,94 +577,213 @@ mod tests {
         assert_eq!(c.connected(), 0);
     }
 
-    #[test]
-    fn a_blocked_scan_is_escalated_once_per_run_and_only_after_the_limit() {
-        let t0 = Instant::now();
-        let after = SCAN_BLOCKED_AFTER;
-        // No run of failures: never due.
-        assert!(!recovery_due(&Blocked::default(), t0 + after * 10, after));
+    #[tokio::test(start_paused = true)]
+    async fn it_is_dark_from_the_start_of_the_run_or_the_end_of_the_last_session() {
+        let c = ScanCoordinator::new();
+        tokio::time::sleep(30 * SEC).await;
+        assert_eq!(c.dark_for(clock::now()), 30 * SEC);
+        let (one, other) = (c.begin_session(), c.begin_session());
+        tokio::time::sleep(CARRIED_DATA).await;
+        drop(one);
+        assert_eq!(c.dark_for(clock::now()), Duration::ZERO, "one is still connected");
+        tokio::time::sleep(10 * SEC).await;
+        drop(other);
+        tokio::time::sleep(5 * SEC).await;
+        assert_eq!(c.dark_for(clock::now()), 5 * SEC);
+        // A session that was over in a moment changes nothing.
+        let moment = c.begin_session();
+        tokio::time::sleep(3 * SEC).await;
+        drop(moment);
+        assert_eq!(c.dark_for(clock::now()), 8 * SEC);
+    }
 
-        // A run shorter than the limit is not due; at the limit it is (inclusive).
-        let run = Blocked { since: Some(t0), last: Some(t0), spent: false, announced: false };
-        assert!(!recovery_due(&run, t0 + after - Duration::from_secs(1), after));
-        assert!(recovery_due(&run, t0 + after, after));
-        assert!(recovery_due(&run, t0 + after * 5, after), "still due while rate-limited");
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_scanned_for_while_nobody_asks() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        tokio::time::sleep(3600 * SEC).await;
+        assert_eq!(radio.starts(), 0);
+        assert_eq!(coord.scanned(clock::now()), Duration::ZERO);
+    }
 
-        // Once recovery has done all it may for this run, never again — however
-        // long it lasts. A new run (after a scan started) starts unspent.
-        let spent = Blocked { since: Some(t0), last: Some(t0), spent: true, announced: true };
-        assert!(!recovery_due(&spent, t0 + after * 100, after));
+    #[tokio::test(start_paused = true)]
+    async fn a_light_in_a_hurry_gets_bursts_at_the_configured_pace() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _guard = coord.begin_search();
+        tokio::time::sleep(230 * SEC).await;
+        assert_eq!(radio.starts(), 10, "one every 8 + 15 s, the first at once");
+        assert_eq!(coord.scanned(clock::now()), 10 * WINDOW);
+        assert!(!radio.is_on());
+    }
 
-        // A clock that appears to run backwards saturates to "not due".
-        assert!(!recovery_due(&run, t0 - Duration::from_secs(1), after));
+    #[tokio::test(start_paused = true)]
+    async fn a_patient_one_costs_a_burst_a_minute_until_somebody_hurries() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _working = coord.begin_session();
+        let _patient = coord.search(Hurry::No);
+        tokio::time::sleep(PATIENCE - SEC).await;
+        assert_eq!(radio.starts(), 0, "a light that just dropped gets to reconnect in peace");
+        tokio::time::sleep(651 * SEC).await;
+        assert_eq!(radio.starts(), 10, "one every 8 + 60 s");
+        // The web page looks for new lights: the ordinary pace, from now on
+        // rather than after the long pause.
+        tokio::time::sleep(20 * SEC).await;
+        let hurried = coord.begin_search();
+        tokio::time::sleep(SEC).await;
+        assert!(radio.is_on());
+        tokio::time::sleep(92 * SEC).await;
+        assert_eq!(radio.starts(), 15);
+        drop(hurried);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_nothing_connected_there_is_nothing_to_spare() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _patient = coord.search(Hurry::No);
+        tokio::time::sleep(PATIENCE + 229 * SEC).await;
+        assert_eq!(radio.starts(), 10, "the configured pace, after the first wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_light_missing_for_long_gets_whole_bursts_beside_one_that_flaps() {
+        // The flapping one has to be found again every ten seconds, is found a
+        // second into the burst, and wants the scan out of its way.
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _working = coord.begin_session();
+        let _missing = coord.search(Hurry::No);
+        let (c, on) = (coord.clone(), radio.clone());
+        let _flapping = tokio::spawn(async move {
+            let mut guard = c.search(Hurry::No);
+            loop {
+                guard.set(Hurry::Yes);
+                while !on.is_on() {
+                    tokio::time::sleep(SEC / 10).await;
+                }
+                tokio::time::sleep(SEC).await;
+                guard.set(Hurry::No);
+                tokio::time::sleep(10 * SEC).await;
+            }
+        });
+        tokio::time::sleep(3600 * SEC).await;
+        let on_for = radio.0.lock().unwrap().on_for.clone();
+        let whole = on_for.iter().filter(|d| **d >= WINDOW).count();
+        assert!((40..=60).contains(&whole), "{whole} whole ones of {} in an hour", on_for.len());
+        assert!(on_for.len() >= 180, "the flapping one still gets its own: {}", on_for.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coming_and_going_does_not_shorten_the_pause() {
+        // A light that connects and drops every two seconds, all day, and
+        // starts looking again each time.
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        for _ in 0..600 {
+            let guard = coord.begin_search();
+            tokio::time::sleep(SEC).await;
+            drop(guard);
+            tokio::time::sleep(SEC).await;
+        }
+        let starts = radio.0.lock().unwrap().starts.clone();
+        assert!(starts.len() <= 1200 / 15 + 1, "{} bursts in 20 min", starts.len());
+        assert!(starts.windows(2).all(|w| w[1] - w[0] >= PAUSE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_ends_when_everybody_in_a_hurry_has_been_served() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _working = coord.begin_session();
+        let mut guard = coord.begin_search();
+        tokio::time::sleep(2 * SEC).await;
+        assert!(radio.is_on());
+        guard.set(Hurry::No); // found; it connects next
+        tokio::time::sleep(SEC).await;
+        assert!(!radio.is_on(), "the scan must not compete with the connect");
+        // With nobody in a hurry a burst runs its whole length, which is what
+        // the deaf check counts on.
+        tokio::time::sleep(70 * SEC).await;
+        assert_eq!(radio.0.lock().unwrap().on_for, [2 * SEC, WINDOW]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_left_running_by_somebody_is_cleared_first() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        {
+            let mut log = radio.0.lock().unwrap();
+            log.on = true;
+            log.starts.push(clock::now());
+        }
+        let _guard = coord.begin_search();
+        tokio::time::sleep(SEC).await;
+        assert_eq!(radio.starts(), 2, "stopped, then started");
+        assert!(radio.is_on());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_that_cannot_start_is_tried_once_a_pause_and_ends_quietly() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        radio.fail(Some(Duration::ZERO));
+        // Lights whose connects fail at once come and go all the time.
+        let c = coord.clone();
+        let _flapping = tokio::spawn(async move {
+            loop {
+                let guard = c.begin_search();
+                tokio::time::sleep(SEC).await;
+                drop(guard);
+                tokio::time::sleep(SEC).await;
+            }
+        });
+        tokio::time::sleep(600 * SEC).await;
+        let tries = radio.0.lock().unwrap().tries;
+        assert!(tries <= 2 * (600 / 15 + 2) + 4, "{tries} tries in 10 min");
+        radio.fail(None);
+        tokio::time::sleep(30 * SEC).await;
+        assert!(radio.starts() >= 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scans_that_cannot_start_get_a_reset_however_slowly_they_fail() {
+        for (pause, fails_after) in [0, 15, 60].into_iter().flat_map(|p| [0, 5, 10, 30].map(|f| (p, f))) {
+            for hurry in [Hurry::Yes, Hurry::No] {
+                let (radio, coord) = (FakeRadio::default(), ScanCoordinator::new());
+                radio.fail(Some(fails_after * SEC));
+                let cured = radio.clone();
+                let recovery =
+                    Recovery::new(RecoveryMode::Auto, "hci0".into(), Default::default(), coord.clone(), Default::default())
+                        .carrying_out(move |_| {
+                            cured.fail(None);
+                            Ok(())
+                        });
+                let task = tokio::spawn(scan_loop(radio.clone(), coord.clone(), WINDOW, pause * SEC, Arc::new(recovery)));
+                let _light = coord.search(hurry);
+                tokio::time::sleep(600 * SEC).await;
+                assert!(radio.starts() > 0, "none in 10 min: pause {pause}, {hurry:?}, failing after {fails_after} s");
+                task.abort();
+            }
+        }
     }
 
     #[test]
-    fn a_run_of_failures_survives_idle_moments_but_not_a_long_gap() {
+    fn recovery_is_asked_after_two_minutes_of_failures_in_one_run() {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
-        // The default pause (15 s) retries every 15 s; the gap is the floor.
-        let gap = streak_gap(Duration::from_secs(15));
-        assert_eq!(gap, MIN_STREAK_GAP);
+        let gap = Duration::from_secs(60);
         let mut b = Blocked::default();
-
-        // Failures every 15 s — with the coordinator idle in between, as it is
-        // when the lights' records survive and they sit out their backoff —
-        // are ONE run, and it reaches the limit.
-        for s in (0..=SCAN_BLOCKED_AFTER.as_secs()).step_by(15) {
-            assert_eq!(b.failed(at(s), gap), t0, "the run must keep its start at {s} s");
+        assert_eq!(b.recovery_due(at(10_000)), None, "nothing has failed");
+        for s in (0..=120).step_by(15) {
+            b.failed(at(s), at(s), gap);
+            assert_eq!(b.recovery_due(at(s)), (s >= 120).then_some(t0), "at {s} s");
         }
-        assert!(recovery_due(&b, at(SCAN_BLOCKED_AFTER.as_secs()), SCAN_BLOCKED_AFTER));
-
-        // Spent stays spent within the run...
-        b.spent = true;
-        b.failed(at(135), gap);
-        assert!(!recovery_due(&b, at(135), SCAN_BLOCKED_AFTER));
-        // ...but a failure after a gap longer than the limit (nothing needed
-        // discovery in between) is a new run: fresh start, unspent, not due.
-        assert_eq!(b.failed(at(135 + 61), gap), at(196));
-        assert!(!b.spent);
-        assert!(!recovery_due(&b, at(196), SCAN_BLOCKED_AFTER), "an old run must not make a new one due");
-
-        // A start ends the run and reports how long it lasted (the warnings
-        // are owed a release line)...
-        assert_eq!(b.started(at(210), gap), Some(Duration::from_secs(14)));
-        assert!(b.since.is_none() && b.last.is_none());
-        // ...unless the run had already lapsed — then there is nothing to release.
-        b.failed(at(300), gap);
-        assert_eq!(b.started(at(300 + 61), gap), None);
-        // And with no failures at all, a start reports nothing.
-        assert_eq!(Blocked::default().started(at(0), gap), None);
-    }
-
-    #[test]
-    fn the_run_gap_follows_a_long_retry_interval() {
-        // scan_pause_secs has no upper bound. With a 5-minute pause, failures
-        // are 5 minutes apart; a fixed 60 s gap would make each one a run of
-        // its own and the escalation could never come due.
-        let retry = Duration::from_secs(300);
-        let gap = streak_gap(retry);
-        assert_eq!(gap, Duration::from_secs(900));
-        let t0 = Instant::now();
-        let mut b = Blocked::default();
-        b.failed(t0, gap);
-        assert_eq!(b.failed(t0 + retry, gap), t0, "consecutive retries must stay one run");
-        assert!(recovery_due(&b, t0 + retry, SCAN_BLOCKED_AFTER));
-        // Absurd values saturate instead of panicking.
-        assert_eq!(streak_gap(Duration::MAX), Duration::MAX);
-    }
-
-    #[test]
-    fn guards_are_independent_and_order_agnostic() {
-        let c = ScanCoordinator::new();
-        let a = c.begin_search();
-        let b = c.begin_search();
-        let d = c.begin_search();
-        assert_eq!(c.searching(), 3);
-        drop(b);
-        drop(a);
-        assert_eq!(c.searching(), 1);
-        drop(d);
-        assert_eq!(c.searching(), 0);
+        // Told to wait: not before then.
+        b.ask_at = Some(at(700));
+        b.failed(at(135), at(135), gap);
+        assert_eq!(b.recovery_due(at(699)), None);
+        assert_eq!(b.recovery_due(at(700)), Some(t0));
+        // One that took its time to fail belongs to the same run.
+        b.failed(at(135 + 60), at(135 + 200), gap);
+        assert_eq!(b.since, Some(t0));
+        // One tried long after the last failure is a new run.
+        (b.last, b.ask_at) = (Some(at(135)), Some(at(700)));
+        b.failed(at(135 + 61), at(135 + 61), gap);
+        assert_eq!(b.since, Some(at(196)));
+        assert_eq!(b.recovery_due(at(196 + 119)), None);
+        assert_eq!(b.recovery_due(at(196 + 120)), Some(at(196)));
     }
 }

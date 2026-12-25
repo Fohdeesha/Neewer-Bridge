@@ -12,12 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-// Unknown keys are a hard error, at every level. A mistyped field used to be
-// silently ignored and the default used in its place, so `flush_hzz = 40` ran at
-// 15 Hz, `adress = 26` left a light on channel 1, and nothing in the log said
-// so — the same class of invisible-misconfiguration bug as the "all lights
-// white, wrong profile loaded" story that made the startup log announce which
-// config it read. Refusing the file is the only outcome the user can act on.
+// Unknown keys are a hard error, at every level: with a mistyped one ignored,
+// `flush_hzz = 40` would run at 15 Hz and nothing would say so.
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -32,7 +28,7 @@ pub struct Config {
     pub lights: Vec<LightCfg>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtNet {
     /// Local IP to bind the ArtNet UDP listener to. `0.0.0.0` = all interfaces.
@@ -59,7 +55,7 @@ pub struct ArtNet {
 }
 
 /// One extra ArtNet listener (see `ArtNet::inputs`).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtNetInput {
     /// Optional label used in logs (defaults to `input1`, `input2`, …).
@@ -104,7 +100,8 @@ impl ArtNet {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ble {
-    /// Adapter selector. `"default"` = first adapter reported by the OS.
+    /// Adapter selector: `"default"` (the first), a position, an id (`hci1`), an
+    /// address, or part of the name (`ble::choose`).
     #[serde(default = "default_adapter")]
     pub adapter: String,
     /// Max BLE state updates pushed to each light per second (coalescing cap).
@@ -130,21 +127,17 @@ pub struct Ble {
     /// connections makes the kernel log `LE Set Scan Enable` timeouts).
     #[serde(default = "default_scan_window_secs")]
     pub scan_window_secs: u64,
-    /// Pause between discovery bursts, seconds, while a light is still missing.
-    /// A returning/flaky fixture is picked up within roughly one burst+pause,
-    /// without a continuous scan. `0` = scan continuously *while* something is
-    /// missing (still off once all are connected).
+    /// Pause between discovery bursts, seconds, while a light is still missing
+    /// (longer once it has been missing for an hour, see `scan.rs`). `0` = scan
+    /// continuously *while* something is missing (still off once all are
+    /// connected).
     #[serde(default = "default_scan_pause_secs")]
     pub scan_pause_secs: u64,
-    /// What the bridge may do when the OS Bluetooth stack's record of a light
-    /// goes stale — it reports the light connected with no link behind it, its
-    /// connect is a silent no-op and its disconnect never completes (seen on
-    /// BlueZ; see `recovery.rs`). `auto` = power-cycle the adapter, then restart
-    /// bluetoothd if the record survives; `adapter` = the power-cycle only;
-    /// `off` = park the light and log until the record clears by other means.
-    /// The same ladder, under the same setting, also serves a discovery scan
-    /// that cannot be started at all for two minutes (`scan.rs`) and a controller
-    /// that has stopped passing traffic (`controller.rs`).
+    /// What the bridge may do when Bluetooth is stuck in a way that only a reset
+    /// clears (`recovery.rs`; Linux only). `auto` = power-cycle the adapter, and
+    /// if that does not help restart bluetoothd; `adapter` = the power-cycle
+    /// only; `off` = only say so. The name is from the first such trouble, a
+    /// stale record of a light, and stays for the configs that use it.
     #[serde(default = "default_stale_link_recovery")]
     pub stale_link_recovery: String,
 }
@@ -152,7 +145,7 @@ pub struct Ble {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Failsafe {
-    /// Behaviour when ArtNet data stops. v1 implements `"hold"` only.
+    /// What the lights do when their ArtNet data stops: see [`FailsafeMode`].
     #[serde(default = "default_failsafe_mode")]
     pub mode: String,
     /// Seconds of no ArtNet before acting. `0` = never (hold forever).
@@ -301,8 +294,9 @@ fn default_flush_hz() -> u32 {
 fn default_probe_secs() -> u64 {
     20
 }
-/// Upper bound for `[ble] refresh_secs`. Anything slower is not a refresh any
-/// more (use 0), and an unbounded value would overflow the actor's clock.
+/// Upper bound for `[ble] refresh_secs` and `probe_secs`. Anything slower is
+/// neither a refresh nor a check any more, and an unbounded value would overflow
+/// the clock.
 pub const MAX_REFRESH_SECS: u64 = 3600;
 fn default_refresh_secs() -> u64 {
     5
@@ -339,12 +333,10 @@ fn default_cmd_type() -> u8 {
 ///
 /// The bound exists only to catch a typo such as `cmd_type = 20`, which would
 /// silently mean "direct frames" and leave a TL120C ignoring every advanced
-/// mode. It must therefore never be tighter than what the catalog itself emits:
-/// it used to be 2, so `add`-ing a `ZRP` built a config the validator then
-/// refused — after the scan, the blink and every prompt — complaining about a
-/// field the user never typed, and the light could not be added at all.
-/// `models::tests::every_model_produces_a_config_the_validator_accepts` is what
-/// keeps the two in step if the catalog is ever regenerated wider.
+/// mode. It must not be tighter than what the catalog emits, or `add` would
+/// build a config the validator refuses;
+/// `models::tests::every_model_produces_a_config_the_validator_accepts` keeps
+/// the two in step.
 pub const MAX_CMD_TYPE: u8 = 3;
 fn default_failsafe_mode() -> String {
     "hold".into()
@@ -426,9 +418,7 @@ impl Config {
     /// `monitor` work out of the box. An **existing but broken** one is a hard
     /// error, never silently replaced with defaults — a config with one bad
     /// entry must not make `ota` or `test` quietly run against the wrong
-    /// adapter/port (this project has been bitten by silently-wrong configs
-    /// before; see the "all lights white" entry in the README's troubleshooting
-    /// section).
+    /// adapter/port.
     ///
     /// Takes the already-performed [`Config::load`] result and whether the file
     /// exists, rather than reading the file itself: `main` needs both facts
@@ -497,19 +487,10 @@ impl Config {
         // wildcard bind claims the port on every interface, so mixing it with
         // any other input on that port would fail at bind time (EADDRINUSE on
         // Linux) — reject it here with a clearer message.
-        // Every spelling of the unspecified address, not just the three common
-        // ones: `::0` and `0:0:0:0:0:0:0:0` are the same wildcard as `::` and
-        // used to slip past this check, turning a clear config error into a bare
-        // EADDRINUSE at bind time. Parsing is what makes that exhaustive.
-        //
-        // Comparing two inputs for "same address" needs the same treatment, and
-        // for the same reason: `::1` and `0:0:0:0:0:0:0:1` are one address, and
-        // a raw string compare called them different, passed validation, and
-        // then died at bind with a bare `EADDRINUSE` / `os error 10048`. So
-        // compare PARSED addresses whenever both parse, and fall back to the
-        // trimmed strings when one doesn't (an interface name or a hostname —
-        // `artnet::bind` resolves those, and the identical text is still an
-        // identical bind).
+        // Addresses are compared parsed, because one address has many spellings
+        // (`::`, `::0`, `0:0:0:0:0:0:0:0`), and as text when one doesn't parse:
+        // a hostname, which `artnet::bind` resolves, is still the same bind when
+        // it is the same text.
         let parse_ip = |ip: &str| {
             let t = ip.trim();
             let t = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(t);
@@ -553,8 +534,11 @@ impl Config {
         if self.ble.flush_hz == 0 {
             bail!("[ble] flush_hz must be ≥ 1 (max BLE updates per light per second)");
         }
-        if self.ble.probe_secs == 0 {
-            bail!("[ble] probe_secs must be ≥ 1 (seconds between connection-health probes)");
+        if !(1..=MAX_REFRESH_SECS).contains(&self.ble.probe_secs) {
+            bail!(
+                "[ble] probe_secs must be 1 to {MAX_REFRESH_SECS}, the seconds between connection checks (got {})",
+                self.ble.probe_secs
+            );
         }
         if self.ble.refresh_secs > MAX_REFRESH_SECS {
             bail!(
@@ -588,16 +572,10 @@ impl Config {
                 }
             }
         }
-        // Turning the console off with no file sink installs NO logging layer at
-        // all, so the process goes completely dark — measured: a failing command
-        // exits 1 having written **zero bytes**, including the error explaining
-        // why. `console = false` reads as "quieter", not "discard every
-        // diagnostic this program will ever produce", and there is no way to
-        // discover the difference from the outside. Same rule as the zero-valued
-        // settings below: refuse a setting that silently does something else.
-        // (A config that fails to validate still gets DEFAULT logging — `main`
-        // falls back with `unwrap_or_default` — so this message is always
-        // visible, even though it is a message about logging being off.)
+        // The console off and no file means no log at all: a failing command
+        // would exit 1 without a word. That is not what `console = false` reads
+        // like, so it is refused. (`main` logs with the defaults while the
+        // config does not validate, so this message is always seen.)
         let file_sink = self.logging.file.as_deref().is_some_and(|p| !p.is_empty());
         if !self.logging.console && !file_sink {
             bail!(
@@ -606,12 +584,8 @@ impl Config {
                  log to disk instead, or leave `console = true`."
             );
         }
-        // Rotation sizes only matter when a file sink is configured. Zero is a
-        // typo, not a setting — it reads as "unlimited"/"no rotations" but the
-        // writer clamps it to 1, so the user silently gets a 1 MB / 1-file log.
-        // Say so instead of quietly doing something else (the same rule the
-        // [ble] zero-value checks above exist for). The condition below is the
-        // same "is the file sink on?" test logging::init uses.
+        // Rotation sizes only matter when a file sink is configured. Zero reads
+        // as "unlimited" or "no rotations", but the writer takes it as 1.
         if file_sink {
             if self.logging.max_size_mb == 0 {
                 bail!("[logging] max_size_mb must be ≥ 1 (size in MB at which the log file rotates)");
@@ -860,14 +834,13 @@ pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
 }
 
 /// Canonical upper-case colon form, e.g. `AA:BB:CC:DD:EE:FF`.
+pub fn format_mac(b: [u8; 6]) -> String {
+    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[0], b[1], b[2], b[3], b[4], b[5])
+}
+
+/// [`format_mac`] of a MAC in any accepted spelling; upper-cased if it is none.
 pub fn normalize_mac(s: &str) -> String {
-    match parse_mac(s) {
-        Ok(b) => format!(
-            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            b[0], b[1], b[2], b[3], b[4], b[5]
-        ),
-        Err(_) => s.to_uppercase(),
-    }
+    parse_mac(s).map(format_mac).unwrap_or_else(|_| s.to_uppercase())
 }
 
 /// Compare two MAC strings for equality regardless of case/separator.
@@ -1177,9 +1150,8 @@ port = 6999
     #[test]
     fn append_light_refuses_an_unreadable_config() {
         // A config that EXISTS but cannot be read (here: invalid UTF-8) must be
-        // a hard error: the old `read_to_string(..).unwrap_or_default()` treated
-        // every read failure as "empty file" and the validated write below then
-        // REPLACED the user's whole config with one holding only the new light.
+        // a hard error. Taken for an empty file, it would be REPLACED by one
+        // holding only the new light.
         let path = std::env::temp_dir().join(format!("nb_unreadable_{}.toml", std::process::id()));
         let original: &[u8] = &[0xFF, 0xFE, b'j', b'u', b'n', b'k'];
         std::fs::write(&path, original).unwrap();
@@ -1298,11 +1270,8 @@ port = 6999
 
     #[test]
     fn unknown_config_keys_are_rejected_at_every_level() {
-        // A mistyped key used to be dropped on the floor and the default used
-        // instead, silently: `flush_hzz = 40` ran at 15 Hz and `adress = 26` left
-        // the light on channel 1, with nothing in the log to say so. Every
-        // deserialized struct now denies unknown fields, and serde names the
-        // offender plus the valid keys, so the message is actionable.
+        // serde names the offender and the valid keys, so the message is
+        // something to act on.
         let cases = [
             ("[artnetx]\nport = 1\n", "artnetx"),
             ("[artnet]\nprot = 6454\n", "prot"),
@@ -1327,11 +1296,8 @@ port = 6999
 
     #[test]
     fn every_spelling_of_the_wildcard_address_is_caught() {
-        // The check used to compare against three literal strings, so `::0` and
-        // the fully-expanded form walked past it and failed at bind time with a
-        // bare EADDRINUSE instead of this message. Each of these binds the port
-        // on every interface, so pairing it with ANY other input on that port is
-        // a config error.
+        // Each of these binds the port on every interface, so pairing it with
+        // ANY other input on that port is a config error.
         for wildcard in ["0.0.0.0", "::", "[::]", "::0", "0:0:0:0:0:0:0:0", " 0.0.0.0 ", "0000:0000:0000:0000:0000:0000:0000:0000"] {
             let mut c = Config::default();
             c.artnet.bind_ip = wildcard.into();

@@ -199,7 +199,8 @@ fn sat_value(dmx: u8) -> u8 {
 }
 
 /// RGB → HSI: hue 0..=359, sat 0..=100, brightness 0..=100. Standard HSV
-/// derivation (value = max component), integer math with rounding.
+/// derivation (value = max component), in integers, everything rounded to the
+/// nearest.
 fn rgb_to_hsi(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     let (r, g, b) = (r as i32, g as i32, b as i32);
     let max = r.max(g).max(b);
@@ -210,13 +211,15 @@ fn rgb_to_hsi(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     let hue = if delta == 0 {
         0
     } else {
-        let h = if max == r {
-            60 * (g - b) / delta
+        let (part, from) = if max == r {
+            (g - b, 0)
         } else if max == g {
-            60 * (b - r) / delta + 120
+            (b - r, 120)
         } else {
-            60 * (r - g) / delta + 240
+            (r - g, 240)
         };
+        // 60 * part / delta, to the nearest; `part` can be negative.
+        let h = (120 * part + delta).div_euclid(2 * delta) + from;
         h.rem_euclid(360) as u16
     };
     (hue, sat, bri)
@@ -385,10 +388,8 @@ pub fn map_dmx(profile: Profile, slice: &[u8], cct: CctRange) -> LightState {
             st.pixel_speed = brightness_value(ch(2)); // 0..=100 motion speed
             st.pixel_dir = if ch(3) < 128 { 0 } else { 1 };
             st.seg_count = PIXEL_SEGMENTS as u8;
-            for i in 0..PIXEL_SEGMENTS {
-                let hue = hue_value(ch(4 + i * 2));
-                let sat = sat_value(ch(5 + i * 2));
-                st.segments[i] = Block::Hsi { hue, sat };
+            for (i, segment) in st.segments.iter_mut().take(PIXEL_SEGMENTS).enumerate() {
+                *segment = Block::Hsi { hue: hue_value(ch(4 + i * 2)), sat: sat_value(ch(5 + i * 2)) };
             }
         }
     }
@@ -608,5 +609,24 @@ mod tests {
         assert_eq!(extract_slice(&buf, 4, 2), Some(&[40u8, 50][..]));
         assert_eq!(extract_slice(&buf, 5, 2), None); // runs past end
         assert_eq!(extract_slice(&buf, 0, 1), None); // 0 is invalid (1-based)
+    }
+
+    #[test]
+    fn every_hue_comes_back_as_it_was_sent() {
+        // The standard HSV → RGB, rounded to 8 bits as openHAB sends it, and
+        // back through ours.
+        for h in 0..360u32 {
+            let x = 1.0 - ((f64::from(h) / 60.0) % 2.0 - 1.0).abs();
+            let (r, g, b) = match h / 60 {
+                0 => (1.0, x, 0.0),
+                1 => (x, 1.0, 0.0),
+                2 => (0.0, 1.0, x),
+                3 => (0.0, x, 1.0),
+                4 => (x, 0.0, 1.0),
+                _ => (1.0, 0.0, x),
+            };
+            let q = |v: f64| (v * 255.0).round() as u8;
+            assert_eq!(rgb_to_hsi(q(r), q(g), q(b)), (h as u16, 100, 100));
+        }
     }
 }
