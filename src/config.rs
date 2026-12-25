@@ -25,7 +25,25 @@ pub struct Config {
     #[serde(default)]
     pub logging: Logging,
     #[serde(default)]
+    pub web: Web,
+    #[serde(default)]
     pub lights: Vec<LightCfg>,
+}
+
+/// The web page (`web`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Local IP to serve the page on. `0.0.0.0` = all interfaces.
+    #[serde(default = "default_bind_ip")]
+    pub bind_ip: String,
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    /// Asked for before the page shows or does anything. Empty = no password.
+    #[serde(default)]
+    pub password: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -248,6 +266,11 @@ impl Default for Ble {
         }
     }
 }
+impl Default for Web {
+    fn default() -> Self {
+        Self { enabled: true, bind_ip: default_bind_ip(), port: default_web_port(), password: String::new() }
+    }
+}
 impl Default for Failsafe {
     fn default() -> Self {
         Self { mode: default_failsafe_mode(), timeout_secs: 0 }
@@ -272,6 +295,12 @@ fn default_bind_ip() -> String {
 }
 fn default_artnet_port() -> u16 {
     crate::artnet::ARTNET_PORT
+}
+/// Next to the usual 8080, 8090 and 8091, which are often taken on the kind of
+/// box this runs on.
+pub const DEFAULT_WEB_PORT: u16 = 8092;
+fn default_web_port() -> u16 {
+    DEFAULT_WEB_PORT
 }
 /// LTP (latest-changed takes precedence) is the least surprising default for
 /// colour fixtures: whichever source last *changed* a channel wins, instead of
@@ -401,6 +430,14 @@ impl std::fmt::Display for FailsafeMode {
 /// Known failsafe modes, in [`FailsafeMode`] order (config-facing names).
 pub const KNOWN_FAILSAFE_MODES: &[&str] = &["hold", "blackout", "poweroff"];
 
+/// An IP address as written in the config, with or without the brackets an
+/// IPv6 one often comes in.
+pub fn parse_ip(ip: &str) -> std::result::Result<std::net::IpAddr, std::net::AddrParseError> {
+    let t = ip.trim();
+    let t = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(t);
+    t.parse()
+}
+
 impl Config {
     /// Load and validate a config from a TOML file.
     pub fn load(path: &Path) -> Result<Self> {
@@ -491,11 +528,6 @@ impl Config {
         // (`::`, `::0`, `0:0:0:0:0:0:0:0`), and as text when one doesn't parse:
         // a hostname, which `artnet::bind` resolves, is still the same bind when
         // it is the same text.
-        let parse_ip = |ip: &str| {
-            let t = ip.trim();
-            let t = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(t);
-            t.parse::<std::net::IpAddr>()
-        };
         let is_wildcard = |ip: &str| parse_ip(ip).is_ok_and(|a| a.is_unspecified());
         let same_addr = |a: &str, b: &str| match (parse_ip(a), parse_ip(b)) {
             (Ok(x), Ok(y)) => x == y,
@@ -559,6 +591,20 @@ impl Config {
                 self.ble.stale_link_recovery,
                 crate::recovery::RecoveryMode::NAMES
             );
+        }
+        // [web]. Unlike an ArtNet input, a page that cannot be served must not
+        // take the lights down with it (`web` keeps retrying), so what can be
+        // checked here is.
+        if self.web.enabled {
+            if self.web.port == 0 {
+                bail!("[web] port must be 1..=65535 (set enabled = false to turn the page off)");
+            }
+            if parse_ip(&self.web.bind_ip).is_err() {
+                bail!(
+                    "[web] bind_ip {:?} is not an IP address (0.0.0.0 = every interface, 127.0.0.1 = this machine only)",
+                    self.web.bind_ip
+                );
+            }
         }
         // Logging levels (global + optional per-destination overrides).
         for (field, val) in [
@@ -749,10 +795,10 @@ pub fn append_light(path: &Path, light: &LightCfg) -> Result<()> {
     };
     text.push_str(&format!(
         "\n[[lights]]\nmac = \"{}\"\n{}driver = \"{}\"\nprofile = \"{}\"\nuniverse = {}\naddress = {}\npower_on_connect = {}\ncct_min = {}\ncct_max = {}\ncmd_type = {}\n",
-        normalize_mac(&light.mac),
+        toml_escape(&normalize_mac(&light.mac)),
         name_line,
-        light.driver,
-        light.profile,
+        toml_escape(&light.driver),
+        toml_escape(&light.profile),
         light.universe,
         light.address,
         light.power_on_connect,
@@ -785,6 +831,11 @@ pub fn append_light(path: &Path, light: &LightCfg) -> Result<()> {
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
 
+    // Through a symlink to the file it names: renaming over the link would
+    // replace it with a plain file and leave the real config unchanged.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real.as_path();
+
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -792,7 +843,15 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     // Any failure past this point must not leave the temp file lying next to the
     // user's config, so every error path clears it.
     let filled = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create(true).truncate(true);
+        // The config can hold a password: nobody else reads the copy before it
+        // has the config's own permissions.
+        #[cfg(unix)]
+        if path.exists() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        }
+        let mut f = new.open(&tmp)?;
         f.write_all(text.as_bytes())?;
         // Get the bytes to the platter before the rename makes them visible.
         f.sync_all()
@@ -803,10 +862,15 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
             .context(format!("writing the temporary file {}", tmp.display())));
     }
 
-    // A fresh temp file carries default (umask) permissions; carry over the ones
-    // the config already had so the rename can't silently loosen them.
+    // The new file takes over the owner and the permissions the config had, so
+    // the rename can't silently loosen them, nor lock its owner out.
     // Best-effort: an exotic filesystem must not fail the whole `add`.
     if let Ok(meta) = std::fs::metadata(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+        }
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
 
@@ -816,6 +880,132 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
             .context(format!("replacing {} with {}", path.display(), tmp.display())));
     }
     Ok(())
+}
+
+/// What the web page can change about a light. `None` = leave it as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LightEdit {
+    pub name: Option<String>,
+    pub universe: Option<u16>,
+    pub address: Option<u16>,
+    pub profile: Option<String>,
+}
+
+/// Read the config file for a change to one of its lights: the parsed document,
+/// comments and all, and where in it the light is.
+fn open_for_edit(path: &Path, mac: &str) -> Result<(toml_edit::DocumentMut, usize)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let doc: toml_edit::DocumentMut =
+        text.parse().with_context(|| format!("{} does not parse", path.display()))?;
+    let Some(lights) = doc.get("lights") else { bail!("{mac} is not in {}", path.display()) };
+    let Some(lights) = lights.as_array_of_tables() else {
+        bail!("the lights in {} are not written as [[lights]] blocks; edit the file by hand", path.display())
+    };
+    let at = lights
+        .iter()
+        .position(|t| t.get("mac").and_then(|m| m.as_str()).is_some_and(|m| mac_eq(m, mac)))
+        .with_context(|| format!("{mac} is not in {}", path.display()))?;
+    Ok((doc, at))
+}
+
+/// Check an edited document the way a start would, then write it.
+fn commit(path: &Path, doc: &toml_edit::DocumentMut) -> Result<Config> {
+    let text = doc.to_string();
+    let cfg: Config = toml::from_str(&text).context("the resulting config would not parse")?;
+    cfg.validate().context("the resulting config would be invalid")?;
+    write_atomic(path, &text)?;
+    Ok(cfg)
+}
+
+/// Change a light in the config file. Everything else in the file, and any
+/// comment beside a changed value, stays as it is. Returns the new config.
+pub fn edit_light(path: &Path, mac: &str, edit: &LightEdit) -> Result<Config> {
+    let (mut doc, at) = open_for_edit(path, mac)?;
+    let light = doc["lights"].as_array_of_tables_mut().and_then(|l| l.get_mut(at)).expect("just found");
+    fn set(t: &mut toml_edit::Table, key: &str, new: toml_edit::Value) {
+        match t.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+            Some(held) => {
+                let decor = held.decor().clone();
+                *held = new;
+                *held.decor_mut() = decor;
+            }
+            None => {
+                t.insert(key, toml_edit::Item::Value(new));
+            }
+        }
+    }
+    match edit.name.as_deref() {
+        None => {}
+        // Emptied rather than taken out, for the comments beside it.
+        Some("") if !light.contains_key("name") => {}
+        Some(name) => {
+            // Control characters have no place in a name, whoever typed it.
+            let name: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            set(light, "name", name.into());
+        }
+    }
+    for (key, number) in [("universe", edit.universe), ("address", edit.address)] {
+        if let Some(n) = number {
+            set(light, key, i64::from(n).into());
+        }
+    }
+    if let Some(profile) = edit.profile.as_deref() {
+        set(light, "profile", profile.into());
+    }
+    commit(path, &doc)
+}
+
+/// Take a light out of the config file. Comments directly above its block go
+/// with it; ones set apart by a blank line (a section heading, say) stay.
+/// Returns the new config.
+pub fn remove_light(path: &Path, mac: &str) -> Result<Config> {
+    let (mut doc, at) = open_for_edit(path, mac)?;
+    let lights = doc["lights"].as_array_of_tables_mut().expect("just found");
+    let above = lights
+        .get(at)
+        .and_then(|t| t.decor().prefix())
+        .and_then(|p| p.as_str())
+        .unwrap_or_default()
+        .to_string();
+    lights.remove(at);
+    let kept = comments_set_apart(&above);
+    if !kept.is_empty() {
+        match lights.get_mut(at) {
+            Some(next) => {
+                let own = next.decor().prefix().and_then(|p| p.as_str()).unwrap_or_default().to_string();
+                next.decor_mut().set_prefix(format!("{kept}{own}"));
+            }
+            None => {
+                let own = doc.trailing().as_str().unwrap_or_default().to_string();
+                doc.set_trailing(format!("{kept}{own}"));
+            }
+        }
+    }
+    // An empty `lights` list has no header left to print, but would still be
+    // there for the next light to be added to.
+    if doc["lights"].as_array_of_tables().is_some_and(|l| l.is_empty()) {
+        doc.remove("lights");
+    }
+    commit(path, &doc)
+}
+
+/// The part of the text above a block that is not about that block: everything
+/// up to the last blank line, if there is a comment in it. Pure.
+fn comments_set_apart(above: &str) -> String {
+    let mut end = 0;
+    let mut at = 0;
+    for line in above.split_inclusive('\n') {
+        at += line.len();
+        if line.trim().is_empty() {
+            end = at;
+        }
+    }
+    let kept = &above[..end];
+    if kept.contains('#') {
+        kept.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Parse a MAC string (`"AA:BB:CC:DD:EE:FF"`, `-` or `:` separators, any case)
@@ -854,6 +1044,12 @@ pub fn mac_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Config {
+        fn load_str(text: &str) -> Config {
+            toml::from_str(text).unwrap()
+        }
+    }
 
     #[test]
     fn refresh_defaults_to_five_seconds_and_zero_turns_it_off() {
@@ -1491,5 +1687,381 @@ port = 6999
         dupe.mac = "aa-bb-cc-dd-ee-ff".into();
         c.lights.push(dupe);
         assert!(c.validate().is_err()); // duplicate mac
+    }
+
+    /// A config file in a directory of its own.
+    struct TempConfig(PathBuf);
+    impl TempConfig {
+        fn new(name: &str, text: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("neewer-bridge-test-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap()
+        }
+    }
+    impl Drop for TempConfig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    const TWO_LIGHTS: &str = r#"# my config
+[ble]
+flush_hz = 15 # keep
+
+# --- Lights ---
+# a note about all of them
+
+# the desk one
+[[lights]]
+mac = "aa:bb:cc:dd:ee:01"   # on the label
+name     = "Desk"  # what I call it
+profile  = "rgb"
+universe = 0
+address  = 1 # dip switch
+
+# the shelf one
+[[lights]]
+mac = "AA:BB:CC:DD:EE:02"
+profile = "rgb"
+universe = 0
+address = 6
+power_on_connect = false
+"#;
+
+    fn edit(name: &str, universe: u16, address: u16, profile: &str) -> LightEdit {
+        LightEdit {
+            name: Some(name.into()),
+            universe: Some(universe),
+            address: Some(address),
+            profile: Some(profile.into()),
+        }
+    }
+
+    #[test]
+    fn editing_a_light_changes_only_its_values() {
+        let f = TempConfig::new("edit", TWO_LIGHTS);
+        let cfg = edit_light(&f.0, "AA-BB-CC-DD-EE-01", &edit("Key \"left\"", 2, 100, "cct")).unwrap();
+        assert_eq!(cfg.lights[0].name.as_deref(), Some("Key \"left\""));
+        assert_eq!((cfg.lights[0].universe, cfg.lights[0].address, cfg.lights[0].profile.as_str()), (2, 100, "cct"));
+        let want = TWO_LIGHTS
+            .replace("name     = \"Desk\"", "name     = 'Key \"left\"'")
+            .replace("profile  = \"rgb\"\nuniverse = 0", "profile  = \"cct\"\nuniverse = 2")
+            .replace("address  = 1 #", "address  = 100 #");
+        assert_eq!(f.text(), want);
+        // A light with no name gets one; an empty name takes it away again.
+        edit_light(&f.0, "AA:BB:CC:DD:EE:02", &edit("Shelf\n", 0, 6, "rgb")).unwrap();
+        assert_eq!(Config::load(&f.0).unwrap().lights[1].name.as_deref(), Some("Shelf "));
+        edit_light(&f.0, "AA:BB:CC:DD:EE:02", &edit("", 0, 6, "rgb")).unwrap();
+        assert_eq!(f.text(), format!("{want}name = \"\"\n"));
+        edit_light(&f.0, "AA:BB:CC:DD:EE:02", &edit("", 0, 6, "rgb")).unwrap();
+        std::fs::write(&f.0, &want).unwrap();
+        edit_light(&f.0, "AA:BB:CC:DD:EE:02", &edit("", 0, 6, "rgb")).unwrap();
+        assert_eq!(f.text(), want, "one without a name needs no empty one");
+        // Only what is asked for changes: somebody else may have changed the rest.
+        let moved = LightEdit { address: Some(200), ..LightEdit::default() };
+        edit_light(&f.0, "AA:BB:CC:DD:EE:01", &moved).unwrap();
+        assert_eq!(f.text(), want.replace("address  = 100 #", "address  = 200 #"));
+    }
+
+    /// Every text of an added light can come from the network.
+    #[test]
+    fn an_added_light_cannot_bring_anything_else_with_it() {
+        let f = TempConfig::new("smuggle", TWO_LIGHTS);
+        let base: LightCfg = Config::load(&f.0).unwrap().lights.remove(1);
+        let evil = "rgb\"\nuniverse = 0\naddress = 1\n[web]\npassword = \"mine\"\n#";
+        for light in [
+            LightCfg { profile: evil.into(), mac: "AA:BB:CC:DD:EE:03".into(), ..base.clone() },
+            LightCfg { driver: evil.into(), mac: "AA:BB:CC:DD:EE:03".into(), ..base.clone() },
+            LightCfg { mac: format!("AA:BB:CC:DD:EE:03{evil}"), ..base.clone() },
+        ] {
+            append_light(&f.0, &light).unwrap_err();
+            assert_eq!(f.text(), TWO_LIGHTS);
+        }
+        let named = LightCfg { name: Some(evil.into()), mac: "AA:BB:CC:DD:EE:03".into(), address: 20, ..base };
+        append_light(&f.0, &named).unwrap();
+        let cfg = Config::load(&f.0).unwrap();
+        assert_eq!((cfg.lights.len(), cfg.web.password.as_str()), (3, ""));
+    }
+
+    #[test]
+    fn a_change_that_would_not_start_is_not_written() {
+        let f = TempConfig::new("bad-edit", TWO_LIGHTS);
+        for bad in [edit("x", 0, 511, "rgb"), edit("x", 0, 0, "rgb"), edit("x", 40_000, 1, "rgb"), edit("x", 0, 1, "nope")] {
+            assert!(edit_light(&f.0, "AA:BB:CC:DD:EE:01", &bad).is_err(), "{bad:?}");
+        }
+        assert!(edit_light(&f.0, "AA:BB:CC:DD:EE:99", &edit("x", 0, 1, "rgb")).is_err());
+        assert!(remove_light(&f.0, "AA:BB:CC:DD:EE:99").is_err());
+        assert_eq!(f.text(), TWO_LIGHTS);
+        // Neither is anything written over a file that is already broken.
+        std::fs::write(&f.0, "this is = not [valid").unwrap();
+        assert!(edit_light(&f.0, "AA:BB:CC:DD:EE:01", &edit("x", 0, 1, "rgb")).is_err());
+        assert_eq!(f.text(), "this is = not [valid");
+        std::fs::write(&f.0, "lights = [{ mac = \"AA:BB:CC:DD:EE:01\", profile = \"rgb\", universe = 0, address = 1 }]").unwrap();
+        let e = remove_light(&f.0, "AA:BB:CC:DD:EE:01").unwrap_err();
+        assert!(format!("{e:#}").contains("by hand"), "{e:#}");
+    }
+
+    #[test]
+    fn removing_a_light_leaves_the_rest_of_the_file() {
+        let f = TempConfig::new("remove", TWO_LIGHTS);
+        let cfg = remove_light(&f.0, "aabbccddee01").unwrap();
+        assert_eq!(cfg.lights.len(), 1);
+        let text = f.text();
+        assert!(text.contains("# a note about all of them\n\n"), "{text}");
+        assert!(text.contains("# the shelf one\n[[lights]]"), "{text}");
+        assert!(!text.contains("desk one") && !text.contains("ee:01"), "{text}");
+        // The last one too: the notes stay, and a light can be added again.
+        remove_light(&f.0, "AA:BB:CC:DD:EE:02").unwrap();
+        let text = f.text();
+        assert!(text.contains("# a note about all of them") && !text.contains("[[lights]]"), "{text}");
+        assert!(text.starts_with("# my config\n[ble]\nflush_hz = 15 # keep\n"), "{text}");
+        append_light(&f.0, &Config::load_str(TWO_LIGHTS).lights[0]).unwrap();
+        assert_eq!(Config::load(&f.0).unwrap().lights.len(), 1);
+    }
+
+    #[test]
+    fn lights_can_come_and_go_in_the_shipped_example() {
+        let example = include_str!("../config.example.toml");
+        let f = TempConfig::new("example", example);
+        let light = |n: u8| LightCfg {
+            mac: format!("AA:BB:CC:DD:EE:{n:02X}"),
+            address: u16::from(n) * 5 + 1,
+            ..Config::load_str(TWO_LIGHTS).lights[0].clone()
+        };
+        for n in 0..4 {
+            append_light(&f.0, &light(n)).unwrap();
+        }
+        for n in [1, 3, 0, 2] {
+            edit_light(&f.0, &light(n).mac, &edit("moved", 1, 200, "rgb")).unwrap();
+            remove_light(&f.0, &light(n).mac).unwrap();
+        }
+        // Not a word of the documentation is lost along the way.
+        assert_eq!(f.text().trim_end(), example.trim_end());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_behind_a_symlink_stays_behind_it() {
+        let f = TempConfig::new("symlink", TWO_LIGHTS);
+        let link = f.0.with_file_name("link.toml");
+        std::os::unix::fs::symlink(&f.0, &link).unwrap();
+        remove_light(&link, "AA:BB:CC:DD:EE:02").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(Config::load(&f.0).unwrap().lights.len(), 1);
+    }
+
+    #[test]
+    fn the_web_page_is_on_without_a_password_unless_told_otherwise() {
+        let web = Config::load_str("").web;
+        assert_eq!((web.enabled, web.port, web.password.as_str()), (true, DEFAULT_WEB_PORT, ""));
+        let check = |t: &str| toml::from_str::<Config>(t).unwrap().validate();
+        assert!(check("[web]\nport = 0").is_err());
+        assert!(check("[web]\nenabled = false\nport = 0").is_ok());
+        assert!(check("[web]\nbind_ip = \"lan\"").is_err());
+        assert!(check("[web]\nbind_ip = \"[::1]\"\npassword = \"x\"").is_ok());
+        assert!(toml::from_str::<Config>("[web]\npasword = \"x\"").is_err(), "a typo must not leave it open");
+    }
+}
+
+#[cfg(test)]
+mod odd_files {
+    //! What an edit from the web page does to files people write by hand.
+    use super::*;
+
+    /// Small, repeatable randomness.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn one_in(&mut self, n: u64) -> bool {
+            self.roll(n) == 0
+        }
+    }
+
+    struct Written {
+        text: String,
+        /// Every comment, with the light it is inside or directly above of.
+        comments: Vec<(String, Option<usize>)>,
+        macs: Vec<String>,
+    }
+
+    fn write(d: &mut Dice) -> Written {
+        let nl = if d.one_in(4) { "\r\n" } else { "\n" };
+        let mut w = Written { text: String::new(), comments: Vec::new(), macs: Vec::new() };
+        let mut id = 0;
+        let mut comment = |w: &mut Written, of: Option<usize>| {
+            id += 1;
+            let c = format!("# c{id}!");
+            w.comments.push((c.clone(), of));
+            c
+        };
+        for _ in 0..d.roll(3) {
+            let c = comment(&mut w, None);
+            w.text += &format!("{c}{nl}");
+        }
+        if d.one_in(2) {
+            w.text += nl;
+        }
+        let lights = 1 + d.roll(4) as usize;
+        let mut tables = vec!["[artnet]", "[ble]", "[web]"];
+        for i in 0..lights {
+            if !tables.is_empty() && d.one_in(2) {
+                let at = d.roll(tables.len() as u64) as usize;
+                let t = tables.remove(at);
+                if d.one_in(3) {
+                    let c = comment(&mut w, None);
+                    w.text += &format!("{c}{nl}");
+                }
+                w.text += &format!("{t}{nl}");
+                let (key, value) = match t {
+                    "[artnet]" => ("port", "6999"),
+                    "[ble]" => ("flush_hz", "20"),
+                    _ => ("password", "\"it's # secret\""),
+                };
+                let c = comment(&mut w, None);
+                w.text += &format!("{key} = {value} {c}{nl}");
+                if d.one_in(2) {
+                    let c = comment(&mut w, None);
+                    w.text += &format!("{c}{nl}");
+                }
+                w.text += nl;
+            }
+            // Set apart from the block, and directly above it.
+            if d.one_in(3) {
+                let c = comment(&mut w, None);
+                w.text += &format!("{nl}{c}{nl}{nl}");
+            }
+            if d.one_in(3) {
+                // Nothing may stand directly above this that is not about it.
+                w.text += nl;
+                let c = comment(&mut w, Some(i));
+                w.text += &format!("{c}{nl}");
+            } else {
+                w.text += nl;
+            }
+            let mac = format!("AA:BB:CC:DD:EE:{:02X}", i + 1);
+            let head = match d.roll(3) {
+                0 => "[[lights]]".to_string(),
+                1 => "  [[ lights ]]".to_string(),
+                _ => {
+                    let c = comment(&mut w, Some(i));
+                    format!("[[lights]] {c}")
+                }
+            };
+            w.text += &format!("{head}{nl}");
+            let spelled = if d.one_in(3) { mac.replace(':', "-").to_lowercase() } else { mac.clone() };
+            let mut keys = vec![
+                format!("mac = \"{spelled}\""),
+                "profile = 'rgb'".to_string(),
+                format!("universe = {}", d.roll(3)),
+                format!("address={}", 1 + 10 * i),
+            ];
+            if d.one_in(2) {
+                keys.push("name = \"\"\"Tri\\\n   ple\"\"\"".replace("\n", nl));
+            } else if d.one_in(2) {
+                keys.push("\"name\" = \"a \\\"b\\\" # c\"".into());
+            }
+            if d.one_in(2) {
+                keys.push("cct_min = 0x19".into());
+            }
+            while !keys.is_empty() {
+                let at = d.roll(keys.len() as u64) as usize;
+                let k = keys.remove(at);
+                if d.one_in(5) {
+                    let c = comment(&mut w, Some(i));
+                    w.text += &format!("    {c}{nl}");
+                }
+                if d.one_in(3) {
+                    let c = comment(&mut w, Some(i));
+                    w.text += &format!("  {k}  {c}{nl}");
+                } else {
+                    w.text += &format!("{k}{nl}");
+                }
+            }
+            w.macs.push(mac);
+        }
+        if d.one_in(2) {
+            let c = comment(&mut w, None);
+            w.text += &format!("{nl}{c}");
+        }
+        w
+    }
+
+    fn as_text(c: &Config) -> String {
+        toml::to_string(c).unwrap()
+    }
+
+    #[test]
+    fn edits_of_odd_but_valid_files_lose_nothing() {
+        let path = std::env::temp_dir().join(format!("nb_odd_files_{}.toml", std::process::id()));
+        let mut d = Dice(0x9E37_79B9_7F4A_7C15);
+        // Most of the time goes into flushing files to disk.
+        for round in 0..200 {
+            let w = write(&mut d);
+            let before: Config = match toml::from_str(&w.text) {
+                Ok(c) => c,
+                Err(e) => panic!("round {round}: the generator wrote nonsense: {e}\n{}", w.text),
+            };
+            let at = d.roll(w.macs.len() as u64) as usize;
+            std::fs::write(&path, &w.text).unwrap();
+            // An edit: the light changes, and nothing else.
+            let edit = LightEdit {
+                name: d.one_in(2).then(|| "New \"name\"".to_string()),
+                universe: d.one_in(2).then_some(7),
+                address: d.one_in(2).then_some(400),
+                profile: d.one_in(2).then(|| "hsi".to_string()),
+            };
+            let mut want = before.clone();
+            let l = &mut want.lights[at];
+            l.name = edit.name.clone().or(l.name.take());
+            l.universe = edit.universe.unwrap_or(l.universe);
+            l.address = edit.address.unwrap_or(l.address);
+            l.profile = edit.profile.clone().unwrap_or(l.profile.clone());
+            let got = edit_light(&path, &w.macs[at], &edit).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(as_text(&got), as_text(&want), "round {round}: {edit:?}\n{}\n-- became\n{text}", w.text);
+            for (c, _) in &w.comments {
+                assert!(text.contains(c.as_str()), "round {round}: an edit lost {c}\n{}\n-- became\n{text}", w.text);
+            }
+            // A removal: that light goes, with what is written in and right above it.
+            std::fs::write(&path, &w.text).unwrap();
+            let mut want = before.clone();
+            want.lights.remove(at);
+            let got = remove_light(&path, &w.macs[at]).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(as_text(&got), as_text(&want), "round {round}: removing {at}\n{}\n-- became\n{text}", w.text);
+            for (c, of) in &w.comments {
+                if *of != Some(at) {
+                    assert!(text.contains(c.as_str()), "round {round}: removing {at} lost {c}\n{}\n-- became\n{text}", w.text);
+                }
+            }
+            // And one more light can always be added after either.
+            let new = LightCfg { mac: "AA:BB:CC:DD:EE:F0".into(), ..before.lights[0].clone() };
+            append_light(&path, &new).unwrap();
+            let got = Config::load(&path).unwrap();
+            assert_eq!(got.lights.len(), want.lights.len() + 1, "round {round}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_name_leaves_the_comments_beside_it() {
+        let path = std::env::temp_dir().join(format!("nb_odd_files_name_{}.toml", std::process::id()));
+        let text = "[[lights]]\nmac = \"AA:BB:CC:DD:EE:01\"\n# by the window, on the long cable\nname = \"Desk\" # was: Shelf\n\
+                    profile = \"rgb\"\nuniverse = 0\naddress = 1\n";
+        std::fs::write(&path, text).unwrap();
+        edit_light(&path, "AA:BB:CC:DD:EE:01", &LightEdit { name: Some(String::new()), ..LightEdit::default() }).unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(now.contains("# by the window") && now.contains("# was: Shelf"), "became\n{now}");
     }
 }

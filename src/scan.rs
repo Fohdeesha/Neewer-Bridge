@@ -314,12 +314,15 @@ impl Radio for Adapter {
 
 /// Start a scan. If one is somehow running already (a stop that did not take,
 /// a stale one in the platform library) every start is refused until it is
-/// stopped, so on a refusal: stop, and try once more.
-async fn start_clean(radio: &impl Radio) -> anyhow::Result<()> {
+/// stopped, so on a refusal: stop, and try once more. Not in the middle of a
+/// reset, if one has begun in the meantime.
+async fn start_clean(radio: &impl Radio, recovery: &Recovery) -> anyhow::Result<()> {
     if radio.start().await.is_ok() {
         return Ok(());
     }
+    recovery.step_over().await;
     radio.stop().await;
+    recovery.step_over().await;
     radio.start().await
 }
 
@@ -362,7 +365,10 @@ async fn scan_loop(
             coord.next_burst(last_ended, &mut waiting_since, pause).await;
         }
         let began = clock::now();
-        if let Err(e) = start_clean(&radio).await {
+        if recovery.step_over().await && coord.searching() == 0 {
+            continue;
+        }
+        if let Err(e) = start_clean(&radio, &recovery).await {
             let now = clock::now();
             blocked.failed(began, now, gap);
             let error = one_line(&e);
@@ -398,9 +404,10 @@ async fn scan_loop(
         let whole = coord.patient() > 0
             && last_whole.is_none_or(|t| clock::now().saturating_duration_since(t) >= slow);
         let ran_whole = coord.burst(window, whole).await;
+        coord.scanning(false, clock::now());
+        recovery.step_over().await;
         radio.stop().await;
         let now = clock::now();
-        coord.scanning(false, now);
         debug!("discovery scan: off");
         last_ended = Some(now);
         if ran_whole {
@@ -427,7 +434,7 @@ async fn unblock(
         );
     }
     let still_blocked = |_| async {
-        let started = start_clean(radio).await.is_ok();
+        let started = start_clean(radio, recovery).await.is_ok();
         if started {
             radio.stop().await;
         }
@@ -522,6 +529,10 @@ mod tests {
     impl FakeRadio {
         fn starts(&self) -> usize {
             self.0.lock().unwrap().starts.len()
+        }
+
+        fn tries(&self) -> usize {
+            self.0.lock().unwrap().tries
         }
 
         fn is_on(&self) -> bool {
@@ -731,7 +742,7 @@ mod tests {
             }
         });
         tokio::time::sleep(600 * SEC).await;
-        let tries = radio.0.lock().unwrap().tries;
+        let tries = radio.tries();
         assert!(tries <= 2 * (600 / 15 + 2) + 4, "{tries} tries in 10 min");
         radio.fail(None);
         tokio::time::sleep(30 * SEC).await;
@@ -758,6 +769,56 @@ mod tests {
                 task.abort();
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_adapter_is_left_alone_while_it_is_being_reset() {
+        let (radio, coord) = (FakeRadio::default(), ScanCoordinator::new());
+        let recovery =
+            Recovery::new(RecoveryMode::Off, "hci0".into(), Default::default(), coord.clone(), Default::default())
+                .carrying_out(|_| Ok(()))
+                .taking(20 * SEC);
+        let recovery = Arc::new(recovery);
+        let _task = tokio::spawn(scan_loop(radio.clone(), coord.clone(), WINDOW, PAUSE, recovery.clone()));
+        let reset = || {
+            let recovery = recovery.clone();
+            tokio::spawn(async move { recovery.reset_now("test").await })
+        };
+        let light = coord.begin_search();
+        tokio::time::sleep(5 * SEC).await;
+        assert!(radio.is_on());
+        reset();
+        tokio::time::sleep(19 * SEC).await;
+        assert!(radio.is_on(), "a scan is not ended in the middle of one");
+        assert_eq!(coord.scanned(clock::now()), WINDOW, "nor does it count as one that hears nothing");
+        tokio::time::sleep(2 * SEC).await;
+        assert!(!radio.is_on());
+        // The next one is due 15 s after that.
+        tokio::time::sleep(12 * SEC).await;
+        reset();
+        tokio::time::sleep(19 * SEC).await;
+        assert_eq!(radio.starts(), 1, "none is started in the middle of one");
+        tokio::time::sleep(2 * SEC).await;
+        assert_eq!(radio.starts(), 2);
+        // Whoever was waiting may be gone by then.
+        tokio::time::sleep(21 * SEC).await;
+        reset();
+        tokio::time::sleep(5 * SEC).await;
+        drop(light);
+        tokio::time::sleep(60 * SEC).await;
+        assert_eq!(radio.starts(), 2);
+        // One that is being started when it begins, and fails over it, is tried
+        // again after it.
+        radio.fail(Some(5 * SEC));
+        let _light = coord.begin_search();
+        tokio::time::sleep(SEC).await;
+        let tries = radio.tries();
+        reset();
+        tokio::time::sleep(19 * SEC).await;
+        assert_eq!(radio.tries(), tries);
+        radio.fail(None);
+        tokio::time::sleep(2 * SEC).await;
+        assert_eq!((radio.tries(), radio.starts()), (tries + 1, 3));
     }
 
     #[test]

@@ -70,6 +70,16 @@ pub fn connections(index: u16) -> std::io::Result<Option<Vec<KernelConn>>> {
     platform::connections(index)
 }
 
+/// How strongly the adapter hears a connected light right now, in dBm. `None`
+/// if the kernel holds no connection to it, or the controller cannot say. The
+/// platform's own reading is of advertisements, which stop on connect.
+///
+/// One small command to the controller, about 25 ms (measured on the StarTech
+/// dongle, 2026-12-23). Linux only, and needs CAP_NET_ADMIN.
+pub async fn link_signal(index: u16, mac: [u8; 6]) -> std::io::Result<Option<i16>> {
+    tokio::task::spawn_blocking(move || platform::link_signal(index, mac)).await.map_err(std::io::Error::other)?
+}
+
 /// Adapter `index`'s own Bluetooth address, most significant byte first.
 pub fn adapter_address(index: u16) -> Option<[u8; 6]> {
     platform::adapter_address(index)
@@ -91,10 +101,11 @@ pub fn is_adv_report(packet: &[u8]) -> bool {
     matches!(packet, [HCI_EVENT_PKT, EVT_LE_META, _, sub, ..] if ADV_SUBEVENTS.contains(sub))
 }
 
-/// The advertiser addresses in one packet read from a raw HCI socket, in the
-/// controller's byte order (least significant byte first). One advertising
-/// event can carry several reports; anything else yields none. Pure.
-pub fn adv_addresses(packet: &[u8]) -> Vec<[u8; 6]> {
+/// The advertisers in one packet read from a raw HCI socket: address, in the
+/// controller's byte order (least significant byte first), and how strongly it
+/// was heard in dBm, if the controller says. One advertising event can carry
+/// several reports; anything else yields none. Pure.
+pub fn adv_reports(packet: &[u8]) -> Vec<([u8; 6], Option<i16>)> {
     let &[HCI_EVENT_PKT, EVT_LE_META, _, sub, count, ..] = packet else { return Vec::new() };
     let mut found = Vec::new();
     let mut at = 5;
@@ -104,14 +115,18 @@ pub fn adv_addresses(packet: &[u8]) -> Vec<[u8; 6]> {
         let (addr_at, len) = match sub {
             // Legacy: type, address type, address, data length, data, RSSI.
             0x02 => (at + 2, packet.get(at + 8).map(|&n| 10 + usize::from(n))),
-            // Directed: a fixed 16 bytes.
+            // Directed: a fixed 16 bytes, RSSI last.
             0x0B => (at + 2, Some(16)),
             // Extended: 24 fixed bytes, the last of them the data length, then the data.
             0x0D => (at + 3, packet.get(at + 23).map(|&n| 24 + usize::from(n))),
             _ => return found,
         };
         let (Some(addr), Some(len)) = (packet.get(addr_at..addr_at + 6), len) else { break };
-        found.push(addr.try_into().expect("six bytes"));
+        // Extended: RSSI follows the address, two PHYs, the set id and the power.
+        let rssi_at = if sub == 0x0D { at + 13 } else { at + len - 1 };
+        // 127 = not available (Core spec Vol 4 Part E 7.7.65.13).
+        let rssi = packet.get(rssi_at).map(|&b| i16::from(b as i8)).filter(|r| *r != 127);
+        found.push((addr.try_into().expect("six bytes"), rssi));
         at += len;
     }
     found
@@ -120,13 +135,19 @@ pub fn adv_addresses(packet: &[u8]) -> Vec<[u8; 6]> {
 /// When each configured light was last heard advertising, as the controller
 /// reported it (the raw HCI socket, below BlueZ). Tells a light that has gone
 /// quiet (switched off, battery flat, out of range) from one that is right
-/// there but cannot be connected to: only the second is the stack's fault.
+/// there but cannot be connected to: only the second is the stack's fault. And
+/// how strongly, for the web page: a light whose link does not last has no other
+/// reading.
 #[derive(Debug, Default)]
 pub struct Heard {
     /// The configured lights, in the controller's byte order.
     watched: Vec<[u8; 6]>,
-    last: Mutex<HashMap<[u8; 6], Instant>>,
+    last: Mutex<HashMap<[u8; 6], Report>>,
+    listening: AtomicBool,
 }
+
+/// When a light was heard, and how strongly in dBm.
+type Report = (Instant, Option<i16>);
 
 impl Heard {
     /// `macs` as written in the config (most significant byte first).
@@ -138,22 +159,42 @@ impl Heard {
                 m
             })
             .collect();
-        Self { watched, last: Default::default() }
+        Self { watched, last: Default::default(), listening: AtomicBool::new(false) }
+    }
+
+    /// Whether the controller's reports are being read at all. When they are
+    /// not (off Linux, no permission), silence says nothing about a light.
+    pub fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    /// Reading the reports has started, or stopped.
+    pub fn set_listening(&self, on: bool) {
+        self.listening.store(on, Ordering::Relaxed);
     }
 
     /// Note every configured light advertising in `packet`, heard at `now`.
     pub fn note(&self, packet: &[u8], now: Instant) {
         let mut last = None;
-        for addr in adv_addresses(packet) {
+        for (addr, rssi) in adv_reports(packet) {
             if self.watched.contains(&addr) {
                 last.get_or_insert_with(|| self.last.lock().unwrap_or_else(|p| p.into_inner()))
-                    .insert(addr, now);
+                    .insert(addr, (now, rssi));
             }
         }
     }
 
     /// When the light with config MAC `mac` was last heard, if ever.
-    pub fn last(&self, mut mac: [u8; 6]) -> Option<Instant> {
+    pub fn last(&self, mac: [u8; 6]) -> Option<Instant> {
+        self.report(mac).map(|(at, _)| at)
+    }
+
+    /// How strongly it was heard then, in dBm.
+    pub fn signal(&self, mac: [u8; 6]) -> Option<(Instant, i16)> {
+        self.report(mac).and_then(|(at, rssi)| Some((at, rssi?)))
+    }
+
+    fn report(&self, mut mac: [u8; 6]) -> Option<Report> {
         mac.reverse();
         self.last.lock().unwrap_or_else(|p| p.into_inner()).get(&mac).copied()
     }
@@ -257,6 +298,36 @@ mod platform {
     }
 
     pub fn counters(index: u16) -> io::Result<Option<Counters>> {
+        let mut read = read_counters(index)?;
+        if let Some(c) = &mut read {
+            let mut own = own_commands();
+            if !own.asking || own.shown.is_none() {
+                own.shown = Some(c.cmd_tx.wrapping_sub(own.sent));
+            }
+            c.cmd_tx = own.shown.unwrap_or(c.cmd_tx);
+        }
+        Ok(read)
+    }
+
+    /// Commands [`link_signal`] has had the kernel send. [`counters`] leaves
+    /// them out: the check for a stuck discovery takes any command as a sign that
+    /// scans reach the controller, and reading a signal strength is no such sign.
+    struct Own {
+        sent: u32,
+        /// A reading is under way. It can take seconds if the controller does not
+        /// answer, and nobody waits for it: until it is known what it sent, the
+        /// count stands still.
+        asking: bool,
+        /// What [`counters`] last made of the count.
+        shown: Option<u32>,
+    }
+
+    fn own_commands() -> std::sync::MutexGuard<'static, Own> {
+        static OWN: std::sync::Mutex<Own> = std::sync::Mutex::new(Own { sent: 0, asking: false, shown: None });
+        OWN.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn read_counters(index: u16) -> io::Result<Option<Counters>> {
         Ok(dev_info(index)?.map(|info| Counters {
             acl_tx: info.stat.acl_tx,
             acl_rx: info.stat.acl_rx,
@@ -351,6 +422,145 @@ mod platform {
         pub type_mask: u32,
         pub event_mask: [u32; 2],
         pub opcode: u16,
+    }
+
+    /// `HCI_CHANNEL_CONTROL`: the kernel's Bluetooth management interface, the
+    /// one bluetoothd itself uses (`doc/mgmt-api.txt` in BlueZ).
+    const HCI_CHANNEL_CONTROL: u16 = 3;
+    /// "Get Connection Information", and the two events that can answer it.
+    const MGMT_GET_CONN_INFO: u16 = 0x0031;
+    const MGMT_COMMAND_COMPLETE: u16 = 0x0001;
+    const MGMT_COMMAND_STATUS: u16 = 0x0002;
+    /// How long the controller may take. It normally answers in 25 ms; the
+    /// kernel gives up on a command after 2 s.
+    const SIGNAL_TIMEOUT: Duration = Duration::from_millis(2500);
+
+    /// The request for `mac` (config byte order). `random` is the address type
+    /// (LE Random, else LE Public).
+    pub(super) fn signal_request(index: u16, mac: [u8; 6], random: bool) -> Vec<u8> {
+        let mut req = Vec::with_capacity(13);
+        for v in [MGMT_GET_CONN_INFO, index, 7] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        req.extend(mac.iter().rev());
+        req.push(if random { 2 } else { 1 });
+        req
+    }
+
+    /// What one packet from the management socket says about our request.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum SignalAnswer {
+        /// Somebody else's news.
+        Unrelated,
+        Signal(i8),
+        /// Refused, with the interface's status code.
+        Refused(u8),
+    }
+
+    pub(super) fn signal_answer(packet: &[u8]) -> SignalAnswer {
+        let word = |at: usize| packet.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        // Event, adapter and length, then the command it answers and a status.
+        let (Some(event), Some(command), Some(&status)) = (word(0), word(6), packet.get(8)) else {
+            return SignalAnswer::Unrelated;
+        };
+        if command != MGMT_GET_CONN_INFO {
+            return SignalAnswer::Unrelated;
+        }
+        match (event, status, packet.get(16)) {
+            // The address (7 bytes) comes between the status and the signal.
+            (MGMT_COMMAND_COMPLETE, 0, Some(&signal)) => SignalAnswer::Signal(signal as i8),
+            (MGMT_COMMAND_COMPLETE | MGMT_COMMAND_STATUS, status, _) => SignalAnswer::Refused(status),
+            _ => SignalAnswer::Unrelated,
+        }
+    }
+
+    /// See [`super::link_signal`]. Blocks for as long as the controller takes.
+    pub fn link_signal(index: u16, mac: [u8; 6]) -> io::Result<Option<i16>> {
+        /// One reading at a time, or they would count each other's commands.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let before = read_counters(index)?;
+        own_commands().asking = true;
+        // Every Neewer light seen so far has a random static address, which has
+        // its top two bits set; the other kind is only the second guess.
+        let random = mac[0] & 0xC0 == 0xC0;
+        let mut read = ask_signal(index, mac, random);
+        if matches!(read, Ok(None)) {
+            read = ask_signal(index, mac, !random);
+        }
+        let after = read_counters(index);
+        let mut own = own_commands();
+        if let (Some(before), Ok(Some(after))) = (before, after) {
+            own.sent = own.sent.wrapping_add(after.cmd_tx.wrapping_sub(before.cmd_tx));
+        }
+        own.asking = false;
+        read
+    }
+
+    fn ask_signal(index: u16, mac: [u8; 6], random: bool) -> io::Result<Option<i16>> {
+        let sock = hci_socket(0)?;
+        // The management channel belongs to no adapter; the request names one.
+        let addr = SockAddrHci {
+            family: libc::AF_BLUETOOTH as libc::sa_family_t,
+            dev: HCI_DEV_NONE,
+            channel: HCI_CHANNEL_CONTROL,
+        };
+        // SAFETY: `addr` is a live `struct sockaddr_hci` and the length is its size.
+        let rc = unsafe {
+            libc::bind(
+                sock.as_raw_fd(),
+                &addr as *const SockAddrHci as *const libc::sockaddr,
+                size_of::<SockAddrHci>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let req = signal_request(index, mac, random);
+        // SAFETY: `req` is a live buffer of the length given.
+        let sent = unsafe { libc::write(sock.as_raw_fd(), req.as_ptr().cast(), req.len()) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let until = std::time::Instant::now() + SIGNAL_TIMEOUT;
+        let mut buf = [0u8; 512];
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the controller did not answer"));
+            }
+            let mut wait = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `wait` is one live, exclusively borrowed `struct pollfd`.
+            let ready = unsafe { libc::poll(&mut wait, 1, left.as_millis().max(1) as libc::c_int) };
+            if ready < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if ready == 0 {
+                continue;
+            }
+            // SAFETY: `buf` is a live, exclusively borrowed buffer of the length given.
+            let n = unsafe { libc::read(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match signal_answer(&buf[..n as usize]) {
+                SignalAnswer::Unrelated => {}
+                // 127: the controller has no reading.
+                SignalAnswer::Signal(127) => return Ok(None),
+                SignalAnswer::Signal(dbm) => return Ok(Some(i16::from(dbm))),
+                // "Not Connected".
+                SignalAnswer::Refused(0x02) => return Ok(None),
+                // "Permission Denied".
+                SignalAnswer::Refused(0x14) => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                SignalAnswer::Refused(status) => {
+                    return Err(io::Error::other(format!("the kernel refused it (status 0x{status:02x})")))
+                }
+            }
+        }
     }
 
     /// Events only, and of those only LE Meta.
@@ -449,8 +659,10 @@ mod platform {
                         info!(adapter = %adapter, "the controller's advertising reports can be counted again");
                     }
                     adverts.listening.store(true, Ordering::Relaxed);
+                    heard.set_listening(true);
                     let e = read_reports(&fd, adverts, heard).await;
                     adverts.listening.store(false, Ordering::Relaxed);
+                    heard.set_listening(false);
                     debug!(adapter = %adapter, error = %e, "the advertising report socket closed; reopening");
                 }
                 // The adapter has gone; the presence check deals with that.
@@ -528,6 +740,10 @@ mod platform {
     }
 
     pub fn connections(_index: u16) -> io::Result<Option<Vec<KernelConn>>> {
+        unsupported()
+    }
+
+    pub fn link_signal(_index: u16, _mac: [u8; 6]) -> io::Result<Option<i16>> {
         unsupported()
     }
 
@@ -683,6 +899,38 @@ mod tests {
     const TL: [u8; 6] = [0x7C, 0x5A, 0xEE, 0x5A, 0x33, 0xCB];
     const OTHER: [u8; 6] = [1, 2, 3, 4, 5, 6];
 
+    fn adv_addresses(packet: &[u8]) -> Vec<[u8; 6]> {
+        adv_reports(packet).into_iter().map(|(addr, _)| addr).collect()
+    }
+
+    #[test]
+    fn a_report_says_how_strongly_it_was_heard() {
+        let signals = |p: &[u8]| adv_reports(p).into_iter().map(|r| r.1).collect::<Vec<_>>();
+        let extended = |rssi: u8, data: &[u8]| {
+            let mut r = ext_report(TL, data);
+            r[13] = rssi;
+            r
+        };
+        assert_eq!(signals(&event(0x0D, &[extended(0xB0, &[1, 2, 3]), extended(0x7F, &[])])), [Some(-80), None]);
+        let legacy = [&[0x00, 0x01][..], &TL, &[2, 7, 7, 0xC4]].concat();
+        assert_eq!(signals(&event(0x02, &[legacy.clone(), legacy])), [Some(-60), Some(-60)]);
+        let directed = [&[0x01, 0x01][..], &TL, &[0x01, 9, 9, 9, 9, 9, 9, 0xA6]].concat();
+        assert_eq!(signals(&event(0x0B, &[directed])), [Some(-90)]);
+        // Cut off before its end.
+        let short = event(0x02, &[[&[0x00, 0x01][..], &TL, &[2, 7]].concat()]);
+        assert_eq!(signals(&short), [None]);
+
+        let mut mac = TL;
+        mac.reverse();
+        let heard = Heard::new([mac]);
+        let now = Instant::now();
+        assert_eq!(heard.signal(mac), None);
+        heard.note(&event(0x0D, &[extended(0xB0, &[])]), now);
+        assert_eq!((heard.last(mac), heard.signal(mac)), (Some(now), Some((now, -80))));
+        heard.note(&event(0x0D, &[extended(0x7F, &[])]), now);
+        assert_eq!((heard.last(mac), heard.signal(mac)), (Some(now), None));
+    }
+
     #[test]
     fn every_report_in_an_advertising_event_is_read() {
         // Checking only the first report let a muted light through on the rig.
@@ -728,6 +976,34 @@ mod tests {
 
     /// The setsockopt and bind take whatever bytes they are given, so a layout
     /// that drifted would set some other filter, silently.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_strength_is_asked_for_and_understood() {
+        use platform::{signal_answer, signal_request, SignalAnswer};
+        let mac = [0xD6, 0x50, 0xF2, 0xF6, 0xBB, 0x1B];
+        // Opcode 0x0031, hci1, 7 bytes: the address backwards, LE Random.
+        assert_eq!(
+            signal_request(1, mac, true),
+            [0x31, 0, 1, 0, 7, 0, 0x1B, 0xBB, 0xF6, 0xF2, 0x50, 0xD6, 2]
+        );
+        assert_eq!(signal_request(0, mac, false)[12], 1);
+        // Command Complete, success: address, type, signal -51, two powers.
+        let mut p = vec![0x01, 0, 0, 0, 13, 0, 0x31, 0, 0, 0x1B, 0xBB, 0xF6, 0xF2, 0x50, 0xD6, 2, 0xCD, 0, 0];
+        assert_eq!(signal_answer(&p), SignalAnswer::Signal(-51));
+        p[8] = 0x02;
+        assert_eq!(signal_answer(&p), SignalAnswer::Refused(2));
+        // Command Status carries only the refusal.
+        assert_eq!(signal_answer(&[0x02, 0, 0, 0, 3, 0, 0x31, 0, 0x14]), SignalAnswer::Refused(0x14));
+        // Anything else on the socket is not for us, and nothing is too short.
+        assert_eq!(signal_answer(&[0x01, 0, 0, 0, 3, 0, 0x05, 0, 0]), SignalAnswer::Unrelated);
+        assert_eq!(signal_answer(&[0x0B, 0, 0, 0, 13, 0, 0x1B, 0xBB, 0xF6, 0xF2]), SignalAnswer::Unrelated);
+        for n in 0..p.len() {
+            assert_ne!(signal_answer(&p[..n]), SignalAnswer::Signal(-51));
+        }
+        // No such adapter: an error, not a hang.
+        assert!(platform::link_signal(0xFFF0, mac).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn hci_socket_structs_have_the_kernels_layout() {

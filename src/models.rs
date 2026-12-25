@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::profile::Profile;
 
@@ -85,6 +85,95 @@ impl Model {
     }
 }
 
+/// What kind of light it is, by its looks: which drawing the web page shows for
+/// it. The page draws each of these (`web/app.js`); a test keeps the two lists
+/// in step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    Tube,
+    TubeGrip,
+    TubeStand,
+    Bar,
+    WideBar,
+    Cylinder,
+    Mat,
+    Torch,
+    Ring,
+    Round,
+    Bulb,
+    TwinArm,
+    Tent,
+    SoftPanel,
+    YokePanel,
+    PocketPanel,
+    SmallPanel,
+    DoorPanel,
+    SmallHead,
+    Head,
+    /// Not a model the catalog knows.
+    Unknown,
+}
+
+impl Shape {
+    /// Model-name beginnings and the shape they mean. The longest one that fits
+    /// a name wins, so an exception (`RGB168`, a pocket panel) can stand beside
+    /// its family (`RGB`, panels with barn doors).
+    const BY_NAME: &'static [(&'static str, Shape)] = &[
+        ("TL", Shape::Tube), ("GC", Shape::Tube),
+        ("BH", Shape::TubeGrip), ("CL124", Shape::TubeGrip), ("CT", Shape::TubeGrip),
+        ("TL40", Shape::TubeStand),
+        ("TL21", Shape::Bar),
+        ("TL98", Shape::WideBar),
+        ("TL97", Shape::Cylinder),
+        ("AF", Shape::Mat), ("FL", Shape::Mat),
+        ("FL12", Shape::Torch),
+        ("RGB18", Shape::Ring), ("RL", Shape::Ring), ("RP", Shape::Ring), ("RB", Shape::Ring), ("RH", Shape::Ring),
+        ("SRP", Shape::Ring), ("WRP", Shape::Ring), ("ZRP", Shape::Ring),
+        ("GR", Shape::Round), ("R06", Shape::Round),
+        ("A19", Shape::Bulb), ("T100", Shape::Bulb),
+        ("BH40", Shape::TwinArm),
+        ("ZK", Shape::Tent),
+        ("GL", Shape::SoftPanel), ("BP", Shape::SoftPanel), ("NL116", Shape::SoftPanel), ("NL192", Shape::SoftPanel),
+        ("AP300", Shape::YokePanel), ("AP600", Shape::YokePanel),
+        ("SL", Shape::PocketPanel), ("RGB168", Shape::PocketPanel), ("RGB176", Shape::PocketPanel),
+        ("RGB190", Shape::PocketPanel), ("RGB-P", Shape::PocketPanel), ("RGB C80", Shape::PocketPanel),
+        ("BP66", Shape::PocketPanel),
+        ("RGB62", Shape::SmallPanel), ("VL", Shape::SmallPanel),
+        ("RGB", Shape::DoorPanel), ("SNL", Shape::DoorPanel), ("NL", Shape::DoorPanel), ("AP", Shape::DoorPanel),
+        ("PL", Shape::DoorPanel),
+        ("FS60", Shape::SmallHead), ("FS100", Shape::SmallHead),
+        ("FS", Shape::Head), ("FS600", Shape::Head), ("CB", Shape::Head), ("AS", Shape::Head), ("MS", Shape::Head),
+        ("HS", Shape::Head), ("HB", Shape::Head), ("X2", Shape::Head), ("Apollo", Shape::Head),
+    ];
+
+    /// The shape for a light known only by what someone called it: only a name
+    /// that reads like a model number (`TL60`, not `Table`) says anything.
+    pub fn guess(name: &str) -> Shape {
+        let first = name.split_whitespace().next().unwrap_or_default();
+        if first.contains(|c: char| c.is_ascii_digit()) {
+            Self::of(name)
+        } else {
+            Shape::Unknown
+        }
+    }
+
+    fn of(model: &str) -> Shape {
+        Self::BY_NAME
+            .iter()
+            .filter(|(start, _)| model.starts_with(start))
+            .max_by_key(|(start, _)| start.len())
+            .map_or(Shape::Unknown, |(_, shape)| *shape)
+    }
+}
+
+impl Model {
+    /// How to draw it.
+    pub fn shape(&self) -> Shape {
+        Shape::of(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Catalog {
     #[serde(default, rename = "model")]
@@ -154,6 +243,26 @@ mod tests {
             );
             // Equal is allowed: fixed-CCT lights (e.g. Apollo 150D @ 5600K).
             assert!(m.cct_min <= m.cct_max, "model {} bad cct range", m.name);
+        }
+    }
+
+    #[test]
+    fn every_model_has_a_drawing() {
+        for m in &Catalog::builtin().models {
+            assert_ne!(m.shape(), Shape::Unknown, "no shape for {}", m.name);
+        }
+        for (name, shape) in [
+            ("TL120C", Shape::Tube), ("TL60 RGB", Shape::Tube), ("TL21C", Shape::Bar), ("TL97C", Shape::Cylinder),
+            ("RGB18(II)", Shape::Ring), ("RGB190", Shape::PocketPanel), ("RGB1", Shape::DoorPanel),
+            ("RGB1200", Shape::DoorPanel), ("FS60C", Shape::SmallHead), ("FS600C", Shape::Head),
+            ("NL140", Shape::DoorPanel), ("NL116SAI", Shape::SoftPanel), ("BP66S", Shape::PocketPanel),
+        ] {
+            assert_eq!(Shape::of(name), shape, "{name}");
+        }
+        assert_eq!(Shape::of("something else"), Shape::Unknown);
+        assert_eq!(Shape::guess("TL60"), Shape::Tube);
+        for name in ["", "Table", "GL overhead", "Key 1"] {
+            assert_eq!(Shape::guess(name), Shape::Unknown, "{name}");
         }
     }
 

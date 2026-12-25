@@ -2,8 +2,11 @@
 
 Control Neewer LED lights from anything that speaks ArtNet (QLC+, a lighting
 console, openHAB...). The bridge receives DMX over the network and drives the
-lights over Bluetooth. Windows and Linux, command line, one config file.
-Tested against real TL120C, TL21C, TL60 RGB, and TL97C fixtures.
+lights over Bluetooth. Windows and Linux, one config file, and a web page to
+see how the lights are doing. Tested against real TL120C, TL21C, TL60 RGB, and
+TL97C fixtures.
+
+![The web page: every light with its colour, its connection and its last 24 hours](docs/web-page.png)
 
 ## Getting started
 
@@ -38,6 +41,9 @@ Tested against real TL120C, TL21C, TL60 RGB, and TL97C fixtures.
 4. Point your ArtNet source at this machine's IP (standard port 6454) on the
    universe and address you picked.
 
+The bridge also has a [web page](#web-page) at `http://<this machine>:8092`,
+where you can add lights instead of using the command line.
+
 Lights are bound by MAC address, so the DMX mapping survives reboots and
 doesn't depend on what order things power on in. A light that drops, loses
 power, or goes out of range reconnects on its own.
@@ -56,8 +62,8 @@ and the config at `/etc/neewer-bridge/config.toml`. The config is created from
 the example on the first install, and upgrades never touch it. Then:
 
 ```
-sudo neewer-bridge add                  # add your lights
-sudo systemctl restart neewer-bridge    # apply them
+sudo neewer-bridge add                  # add your lights (or use the web page)
+sudo systemctl restart neewer-bridge    # apply them (the web page does this itself)
 systemctl status neewer-bridge          # how many lights are connected
 journalctl -u neewer-bridge -f          # the log
 ```
@@ -78,6 +84,19 @@ headphones won't work on that adapter while it's set. Removing the package
 takes the line out again, and a `ControllerMode` you set yourself is left
 alone. If you want classic Bluetooth back, delete the line and run
 `sudo systemctl restart bluetooth`; upgrades won't put it back.
+
+## Web page
+
+Open `http://<this machine>:8092` in a browser. It shows every light: whether
+it's connected, its signal, its last 24 hours, and the colour it's being sent.
+You can add, rename, re-patch and remove lights, blink one to find it, make it
+reconnect, and reset Bluetooth. It doesn't control the lights; that's what DMX
+is for.
+
+The page is open to anyone on your network. Set a `password` under `[web]` in
+the config to change that, or `enabled = false` to turn the page off. The
+password travels unencrypted, so don't put the page on the internet with only
+that in front of it.
 
 ## Commands
 
@@ -132,6 +151,11 @@ stale_link_recovery = "auto"   # Linux: how far the bridge may go to reset the B
 [failsafe]              # what to do when ArtNet for a universe stops arriving
 mode         = "hold"   # hold | blackout | poweroff
 timeout_secs = 0        # 0 = hold the last state forever
+
+[web]                   # the web page
+enabled  = true
+port     = 8092
+password = ""           # empty = none
 
 [logging]
 level   = "info"
@@ -243,6 +267,12 @@ for each source.
   one in your working directory. Run `neewer-bridge lights` to see which
   profile each light actually loaded, and check the `loaded config` line in the
   startup log.
+- **The web page doesn't open.** Check the log for `the web page is at`, which
+  has the address. If another program has the port, the log says so; pick
+  another `port` under `[web]`. A firewall on the machine has to let it through.
+- **The web page opens but says to use the IP address.** Without a password the
+  page only answers to an IP address or a local name (`something.local`, `.lan`,
+  a bare name). Set a password to reach it under a real domain name.
 - **A light never connects and the log says nothing about it.** Check for a
   `still not discovered` warning — that means the bridge has never seen the
   light advertise at all, so it is powered off, out of range, or the `mac` in

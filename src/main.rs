@@ -698,7 +698,11 @@ async fn dispatch(
                 )));
             }
             let cfg = load()?;
-            bridge::run(cfg, bridge::RunOptions { wait_for_adapter: *wait_for_adapter }).await
+            let opts = bridge::RunOptions {
+                wait_for_adapter: *wait_for_adapter,
+                config_path: Some(config_path.to_path_buf()),
+            };
+            bridge::run(cfg, opts).await
         }
     }
 }

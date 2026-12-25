@@ -122,8 +122,7 @@ if [ "$1" = "configure" ]; then
         mv -f "$CONF.dpkg-tmp" "$CONF"
         cat <<EOF
 neewer-bridge: created $CONF from the example.
-  Add your lights:  neewer-bridge add     (or edit the file)
-  Then apply:       systemctl restart neewer-bridge
+  Add your lights:  http://$(hostname):8092     (or: neewer-bridge add)
   Logs:             journalctl -u neewer-bridge -f
 EOF
     fi

@@ -403,7 +403,7 @@ fn in_order<A>(listed: &mut [ListedAdapter<A>]) {
 ///
 /// - `default`: the first,
 /// - a number: that position in the list (see the `adapters` command),
-/// - an address (`E8:EA:6A:BD:EB:52`): that very adapter, the only name that
+/// - an address (`00:1A:7D:DA:71:13`): that very adapter, the only name that
 ///   cannot change (Linux),
 /// - anything else: its id (`hci1`), or failing that, part of its text.
 ///
@@ -1002,6 +1002,61 @@ pub async fn find_scanned(
         return Ok(Some((p, name, rssi)));
     }
     Ok(None)
+}
+
+/// What to call an adapter on the web page: its id, and who made it if it is a
+/// USB one that says so (`hci0 Realtek`). BlueZ's own name for it is the
+/// machine's host name, which tells nobody anything.
+pub fn adapter_name(id: &str) -> String {
+    let maker = adapter_object_name(id)
+        .and_then(|id| std::fs::read_to_string(format!("/sys/class/bluetooth/{id}/device/../manufacturer")).ok());
+    match maker.as_deref().map(str::trim) {
+        Some(maker) if !maker.is_empty() => format!("{id} {maker}"),
+        _ => id.to_string(),
+    }
+}
+
+/// `id` if it is a plain adapter name such as `hci0`, safe to put in a path.
+fn adapter_object_name(id: &str) -> Option<&str> {
+    crate::recovery::adapter_object_path(id).is_ok().then_some(id)
+}
+
+/// Every Neewer light a scan has turned up and that is in range now, as
+/// `(MAC, advertised name, signal)`. For the web page's list of new lights.
+///
+/// `others` remembers the devices that turned out to be something else, so each
+/// is asked for its name once and not every time ([`find_scanned`] has the
+/// reason that matters).
+pub async fn neewer_in_range(
+    adapter: &Adapter,
+    others: &mut std::collections::HashSet<String>,
+) -> Result<Vec<(String, String, Option<i16>)>> {
+    // Phones and the like change their address all day long.
+    if others.len() > 2000 {
+        others.clear();
+    }
+    let mut found = Vec::new();
+    for p in observed(adapter.peripherals().await.context("listing peripherals"))? {
+        let mac = normalize_mac(&p.address().to_string());
+        if others.contains(&mac) {
+            continue;
+        }
+        let Ok(Some(props)) = p.properties().await else { continue };
+        let name = props.local_name.unwrap_or_default();
+        if !props.services.contains(&SERVICE_UUID) && !is_neewer_name(&name) {
+            if !name.is_empty() {
+                others.insert(mac);
+            }
+            continue;
+        }
+        // BlueZ keeps records of devices that are long gone, but gives a signal
+        // only for one the current scan has heard.
+        if cfg!(target_os = "linux") && props.rssi.is_none() {
+            continue;
+        }
+        found.push((mac, name, props.rssi));
+    }
+    Ok(found)
 }
 
 /// Find any readable characteristic for use as a non-mutating liveness probe

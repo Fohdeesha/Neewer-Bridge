@@ -304,18 +304,18 @@ mod tests {
         assert_eq!(resets.len(), 2);
         assert!((300..360).contains(&resets[0]), "{resets:?}");
         // While others work, a session is a session.
-        assert_eq!(run(false), []);
+        assert_eq!(run(false), [0u64; 0]);
     }
 
     #[test]
     fn a_light_that_is_off_never_costs_the_others_a_reset() {
-        assert_eq!(play(5 * DAY, |_| false, |_| false), [], "off from the start");
+        assert_eq!(play(5 * DAY, |_| false, |_| false), [0u64; 0], "off from the start");
         // A dying battery: it drops, advertises for a moment, and is gone. The
         // controller's last report of it never moves again.
-        assert_eq!(play(DAY, |s| s < 4, |_| false), []);
+        assert_eq!(play(DAY, |s| s < 4, |_| false), [0u64; 0]);
         // Or it lasts for ten minutes, or until just before the reset.
-        assert_eq!(play(DAY, |s| s < 600, |_| false), []);
-        assert_eq!(play(DAY, |s| s < 890, |_| false), []);
+        assert_eq!(play(DAY, |s| s < 600, |_| false), [0u64; 0]);
+        assert_eq!(play(DAY, |s| s < 890, |_| false), [0u64; 0]);
         // The phone app takes it over after a quarter of an hour, for the day.
         assert_eq!(play(DAY, |s| !(900..80_000).contains(&s), |_| false), [80_000 + RESET_AFTER.as_secs()]);
     }
@@ -324,9 +324,9 @@ mod tests {
     fn a_light_that_is_reached_is_never_reset_for() {
         // The TL21C in December: its link came up every half minute or so and
         // died within three seconds, all day long.
-        assert_eq!(play(3 * DAY, |_| true, |s| s % 33 == 0), []);
+        assert_eq!(play(3 * DAY, |_| true, |s| s % 33 == 0), [0u64; 0]);
         // Every 19 minutes is still within reach.
-        assert_eq!(play(DAY, |_| true, |s| s % 1140 == 0), []);
+        assert_eq!(play(DAY, |_| true, |s| s % 1140 == 0), [0u64; 0]);
         // If it then stops coming up at all, the clock starts there.
         let resets = play(DAY, |_| true, |s| s < 10_000 && s % 33 == 0);
         assert_eq!(resets[0], 9_999 + 1 + RESET_AFTER.as_secs());

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::future::BoxFuture;
+use tokio::sync::watch;
 use tracing::{field, info, warn};
 
 use crate::clock;
@@ -202,6 +203,9 @@ const RELAPSE: Duration = Duration::from_secs(10 * 60);
 /// connected, and all of them are about to be.
 const DARK_AFTER: Duration = Duration::from_secs(60);
 
+/// The longest a step can take by its own time limits, and a little more.
+const STEP_AT_MOST: Duration = Duration::from_secs(120);
+
 /// How long a reset is remembered, and counts against the next one.
 pub const BUDGET_WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// The least time from one automatic reset to the next, by how many count
@@ -254,9 +258,32 @@ pub struct History {
     turn: tokio::sync::Mutex<()>,
     /// Oldest first.
     resets: Mutex<VecDeque<ResetRecord>>,
+    /// When each step that is being carried out began ([`Stepping`]).
+    steps: watch::Sender<Vec<Instant>>,
 }
 
 pub type SharedHistory = Arc<History>;
+
+/// Held by whoever carries out a step, until it is over. That can be later than
+/// anybody waits for it, if the bridge restarts in the meantime.
+struct Stepping {
+    history: SharedHistory,
+    began: Instant,
+}
+
+impl Stepping {
+    fn begin(history: &SharedHistory) -> Self {
+        let began = clock::now();
+        history.steps.send_modify(|steps| steps.push(began));
+        Self { history: history.clone(), began }
+    }
+}
+
+impl Drop for Stepping {
+    fn drop(&mut self) {
+        self.history.steps.send_modify(|steps| steps.retain(|began| *began != self.began));
+    }
+}
 
 impl History {
     fn resets(&self) -> std::sync::MutexGuard<'_, VecDeque<ResetRecord>> {
@@ -270,6 +297,13 @@ impl History {
         let mut held = self.resets();
         held.retain(|r| now.saturating_duration_since(r.at) < BUDGET_WINDOW);
         held.iter().cloned().collect()
+    }
+
+    /// Note a reset that never ran, for the tests of what reads the history.
+    #[cfg(test)]
+    pub(crate) fn pretend(&self, at: Instant, problem: Problem, subject: &str) {
+        let (step, result) = (Step::CycleAdapter, ResetResult::Done);
+        self.resets().push_back(ResetRecord { at, step, problem, subject: subject.into(), dropped: 0, result, opened: true });
     }
 
     /// Note a reset that is about to run. Only under `turn`, so the newest
@@ -457,7 +491,7 @@ pub enum ManualReset {
 }
 
 /// Carries out a step on the adapter with the given platform id.
-type StepFn = Arc<dyn Fn(Step, String) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type StepFn = Arc<dyn Fn(Step, String, Stepping) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// The one way to reset the Bluetooth stack. One per bridge run, shared by the
 /// light actors, the scan coordinator and the controller checks.
@@ -489,7 +523,7 @@ impl Recovery {
             history,
             scan,
             links,
-            carry_out: Arc::new(|step, adapter| Box::pin(platform::carry_out(step, adapter))),
+            carry_out: Arc::new(|step, adapter, held| Box::pin(platform::carry_out(step, adapter, held))),
             supported: cfg!(target_os = "linux"),
         }
     }
@@ -498,9 +532,26 @@ impl Recovery {
     #[cfg(test)]
     pub(crate) fn carrying_out(mut self, answer: impl Fn(Step) -> Result<()> + Send + Sync + 'static) -> Self {
         self.supported = true;
-        self.carry_out = Arc::new(move |step, _| {
+        self.carry_out = Arc::new(move |step, _, held| {
             let answer = answer(step);
-            Box::pin(async move { answer })
+            Box::pin(async move {
+                let _held = held;
+                answer
+            })
+        });
+        self
+    }
+
+    /// For tests: every step takes so long.
+    #[cfg(test)]
+    pub(crate) fn taking(mut self, time: Duration) -> Self {
+        let carry_out = self.carry_out;
+        self.carry_out = Arc::new(move |step, adapter, held| {
+            let done = carry_out(step, adapter, held);
+            Box::pin(async move {
+                tokio::time::sleep(time).await;
+                done.await
+            })
         });
         self
     }
@@ -524,6 +575,25 @@ impl Recovery {
     /// Whether a request is being worked on, so that another has to wait.
     pub fn is_busy(&self) -> bool {
         self.history.turn.try_lock().is_err()
+    }
+
+    /// Wait until no step is being carried out; returns whether one was. Who
+    /// asks something of the adapter in the middle of one brings it back up too
+    /// soon, and leaving a scan while the power-off is on its way crashes
+    /// bluetoothd (5.66 and 5.82 at least). One that hangs is not waited for.
+    pub async fn step_over(&self) -> bool {
+        let mut steps = self.history.steps.subscribe();
+        let mut waited = false;
+        loop {
+            let now = clock::now();
+            let left = |began: &Instant| STEP_AT_MOST.saturating_sub(now.saturating_duration_since(*began));
+            let longest = steps.borrow_and_update().iter().map(left).max().unwrap_or_default();
+            if longest.is_zero() {
+                return waited;
+            }
+            waited = true;
+            let _ = tokio::time::timeout(longest, steps.changed()).await;
+        }
     }
 
     fn plan(&self, request: Request<'_>) -> Plan {
@@ -669,7 +739,7 @@ impl Recovery {
             result: ResetResult::Running,
             opened,
         });
-        let ran = (self.carry_out)(step, self.adapter_id.clone()).await;
+        let ran = (self.carry_out)(step, self.adapter_id.clone(), Stepping::begin(&self.history)).await;
         match &ran {
             Ok(()) => info!(step = %step, "done"),
             Err(e) => warn!(
@@ -742,7 +812,7 @@ mod platform {
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::blocking::Connection;
 
-    use super::{InProgress, Step};
+    use super::{InProgress, Step, Stepping};
 
     /// Generous: a reply to either call normally arrives within a second.
     const CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -758,10 +828,10 @@ mod platform {
     /// `HCIDEVDOWN`, `_IOW('H', 202, int)`, from `include/net/bluetooth/hci_sock.h`.
     pub(super) const HCIDEVDOWN: libc::c_ulong = 0x4004_48CA;
 
-    pub(super) async fn carry_out(step: Step, adapter_id: String) -> Result<()> {
+    pub(super) async fn carry_out(step: Step, adapter_id: String, held: Stepping) -> Result<()> {
         match step {
-            Step::CycleAdapter => power_cycle_adapter(&adapter_id).await,
-            Step::RestartDaemon => restart_bluetoothd().await,
+            Step::CycleAdapter => power_cycle_adapter(&adapter_id, held).await,
+            Step::RestartDaemon => restart_bluetoothd(held).await,
         }
     }
 
@@ -789,10 +859,10 @@ mod platform {
         Ok(())
     }
 
-    async fn power_cycle_adapter(adapter_id: &str) -> Result<()> {
+    async fn power_cycle_adapter(adapter_id: &str, held: Stepping) -> Result<()> {
         let path = super::adapter_object_path(adapter_id)?;
         let index = crate::hci::hci_index(adapter_id);
-        let busy = InProgress::begin();
+        let busy = (InProgress::begin(), held);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _busy = busy;
             let conn = Connection::new_system().context("connecting to the system D-Bus")?;
@@ -832,8 +902,8 @@ mod platform {
         .context("adapter power-cycle task")?
     }
 
-    async fn restart_bluetoothd() -> Result<()> {
-        let busy = InProgress::begin();
+    async fn restart_bluetoothd(held: Stepping) -> Result<()> {
+        let busy = (InProgress::begin(), held);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _busy = busy;
             let conn = Connection::new_system().context("connecting to the system D-Bus")?;
@@ -857,9 +927,9 @@ mod platform {
 mod platform {
     use anyhow::{bail, Result};
 
-    use super::Step;
+    use super::{Step, Stepping};
 
-    pub(super) async fn carry_out(step: Step, _adapter_id: String) -> Result<()> {
+    pub(super) async fn carry_out(step: Step, _adapter_id: String, _held: Stepping) -> Result<()> {
         bail!("no {step} here: that exists only for BlueZ (Linux)")
     }
 }
@@ -1353,6 +1423,59 @@ mod tests {
         assert_eq!(r.gate.recent_resets()[0].result, ResetResult::Done);
         // And the turn is free again.
         assert_ne!(r.gate.reset_now("web page").await, ManualReset::Busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn others_wait_for_the_end_of_a_step_and_no_longer() {
+        let sec = Duration::from_secs(1);
+        let history = SharedHistory::default();
+        let new = |history: &SharedHistory| {
+            Recovery::new(RecoveryMode::Adapter, "hci0".into(), history.clone(), ScanCoordinator::new(), Default::default())
+                .carrying_out(|_| Ok(()))
+                .taking(5 * sec)
+        };
+        let gate = Arc::new(new(&history));
+        assert!(!gate.step_over().await, "there is none");
+        let asked = gate.clone();
+        let running = tokio::spawn(async move { asked.recover(about(Problem::ControllerDeaf), |_| async { true }).await });
+        tokio::time::sleep(sec).await;
+        let began = clock::now();
+        assert!(gate.step_over().await);
+        assert_eq!(clock::now() - began, 4 * sec);
+        // Seeing whether it helped takes scans and connections.
+        assert!(gate.is_busy() && !gate.step_over().await);
+        assert_eq!(running.await.unwrap(), Outcome::StillBad);
+
+        // One that is cut off with its run is over when it is over, and until then
+        // the next run waits too.
+        let held = Stepping::begin(&history);
+        let next = Arc::new(new(&history));
+        let waits = |gate: &Arc<Recovery>| {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.step_over().await })
+        };
+        let waiting = waits(&next);
+        tokio::time::sleep(60 * sec).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(waiting.await.unwrap());
+
+        // One that hangs, in the kernel say, holds nobody up for good.
+        let _hung = Stepping::begin(&history);
+        let waiting = waits(&next);
+        tokio::time::sleep(STEP_AT_MOST - sec).await;
+        assert!(!waiting.is_finished());
+        tokio::time::sleep(2 * sec).await;
+        assert!(waiting.is_finished() && waiting.await.unwrap());
+        assert!(!next.step_over().await);
+        // Nor does it hide the next one.
+        let held = Stepping::begin(&history);
+        let waiting = waits(&next);
+        tokio::time::sleep(sec).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        tokio::time::sleep(sec).await;
+        assert!(waiting.is_finished() && !next.step_over().await);
     }
 
     #[test]

@@ -1,0 +1,177 @@
+/* neewer-bridge's page. Dark only. Flat sheets on near-black, one red. */
+@font-face{font-family:Archivo;font-weight:500;font-display:swap;src:url(/fonts/archivo-500.woff2) format("woff2")}
+@font-face{font-family:Archivo;font-weight:700;font-display:swap;src:url(/fonts/archivo-700.woff2) format("woff2")}
+@font-face{font-family:Archivo;font-weight:800;font-display:swap;src:url(/fonts/archivo-800.woff2) format("woff2")}
+@font-face{font-family:"DM Mono";font-weight:500;font-display:swap;src:url(/fonts/dm-mono-500.woff2) format("woff2")}
+:root{
+  --page:#0e0e0e;--sheet:#1b1b1a;--raised:#2e2e2c;--hover:#242423;--line:#343432;--field:#111;--field-edge:#7f7e79;
+  --ink:#efeee9;--label:#c9c8c2;--off:#a09f99;--off-edge:#6c6b67;
+  --red:#ff5646;--red-fill:#d8301f;--green:#52d98a;--amber:#ffb541;
+  color-scheme:dark;
+}
+*,::before,::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+body{margin:0;background:var(--page);color:var(--ink);font:500 15px/1.35 Archivo,Arial,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;cursor:default}
+h1,h2,h3,p,dl,dd,ol{margin:0;padding:0}
+ol{list-style:none}
+a{color:inherit;text-decoration:none;cursor:default}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+[hidden]{display:none!important}
+
+.app{display:grid;grid-template:"nav main" auto "side main" 1fr / 224px minmax(0,1fr);gap:10px;max-width:1300px;margin:0 auto;padding:10px 10px 80px}
+.sheet{background:var(--sheet);padding:12px 16px 14px;min-width:0}
+.nav{grid-area:nav}
+.side{grid-area:side;align-self:start;display:grid;gap:10px}
+main{grid-area:main;display:grid;min-width:0}
+/* Every view shares one cell, so the page is as tall as the tallest and nothing beside it moves. */
+.view{grid-area:1/1;visibility:hidden;display:grid;gap:10px;align-content:start;min-width:0}
+.view.on{visibility:visible}
+.home{grid-template-rows:auto 1fr;align-content:stretch}
+/* The log takes the height that is left and scrolls in it, instead of making the page taller. */
+.home .events{display:grid;grid-template-rows:auto 1fr;min-height:300px}
+
+h1{font-size:28px;line-height:1;font-weight:800;letter-spacing:-.05em;white-space:nowrap}
+h1 i{color:var(--red);font-style:normal}
+h2{font-size:18px;line-height:1.2;font-weight:800;letter-spacing:-.02em}
+.mono{font-family:"DM Mono",Consolas,monospace;letter-spacing:-.02em;white-space:nowrap}
+.label{color:var(--label);font-size:13px}
+.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.name{font-weight:700;font-size:17px;letter-spacing:-.02em}
+.head{display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:22px}
+.head h2{flex:none}
+
+.state{display:flex;align-items:center;font-weight:700;white-space:nowrap;min-width:0;color:var(--off)}
+.state::before{content:"";width:11px;height:11px;margin-right:8px;flex:none;border:2px solid var(--off)}
+.state.ok{color:var(--green)}.state.ok::before{background:var(--green);border:0}
+.state.warn{color:var(--amber)}.state.warn::before{background:var(--amber);border:0}
+.state.bad{color:var(--red)}.state.bad::before{background:var(--red);border:0}
+.head .state{font-size:14px}
+.state:empty{visibility:hidden}
+
+.button{font:700 14px/1 Archivo,Arial,sans-serif;letter-spacing:-.01em;height:32px;padding:0 12px;background:var(--sheet);color:var(--ink);border:2px solid var(--ink);border-radius:0;position:relative;overflow:hidden;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;cursor:default;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+.button:hover{background:var(--raised)}
+.button.main{background:var(--ink);color:#111}.button.main:hover{background:#fff}
+.button.danger{background:var(--red-fill);border-color:var(--red-fill);color:#fff}.button.danger:hover{background:#b9281a;border-color:#b9281a}
+.button:disabled{background:#161616;color:var(--off);border:2px dashed var(--off-edge)}
+.button.hold::after{content:"";position:absolute;inset:0;background:#fff;opacity:.35;transform:scaleX(0);transform-origin:left}
+.button.holding::after{transform:none;transition:transform 1.2s linear}
+.buttons{display:flex;gap:8px;flex-wrap:wrap}
+
+.nav nav{margin:10px -10px -6px;display:grid;gap:2px}
+.nav a{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px;border:2px solid transparent}
+.nav a:hover,.row:hover{background:var(--hover)}
+.nav a[aria-current]{border-color:var(--ink);background:var(--raised)}
+.nav .mono{font-size:14px;color:var(--label)}
+.dot{width:12px;height:12px;border-radius:50%;border:2px solid var(--off)}
+.dot.ok{background:var(--green);border:0}.dot.warn{background:var(--amber);border:0}.dot.bad{background:var(--red);border:0}
+.dot.house{border-radius:0;background:var(--ink);border:0}
+.dot.plus{border:0;border-radius:0;color:var(--red);background:linear-gradient(currentColor,currentColor) center/12px 3px no-repeat,linear-gradient(currentColor,currentColor) center/3px 12px no-repeat}
+
+.words{display:grid;grid-template-columns:78px minmax(0,1fr);gap:6px 0;align-items:center}
+.words .label{font-size:14px}
+.facts>div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding:5px 0;align-items:baseline}
+.facts>div:last-child{border:0;padding-bottom:0}
+.facts dt{color:var(--label);font-size:14px;white-space:nowrap}
+.facts dd{font-size:14px;overflow:hidden;text-overflow:ellipsis}
+.side .buttons{display:grid}
+
+.art{display:block;width:96px;height:48px;flex:none;--lit:#2a2a28}
+.art.away{opacity:.55}
+.swatch{height:22px;background:var(--c,var(--field));border:2px solid var(--ink)}
+.swatch.waiting{border-style:dashed;border-color:var(--off-edge)}
+.swatch.none{background:var(--field);border-color:var(--off-edge)}
+.color{display:grid;grid-template-columns:36px minmax(0,1fr);gap:9px;align-items:center}
+
+.row,.columns{display:grid;grid-template-columns:96px 190px 86px minmax(0,1fr);gap:16px;align-items:center}
+.row{border-top:1px solid var(--line);padding:9px 0}
+.row:last-child{padding-bottom:0}
+.columns{color:var(--label);font-size:13px;padding-bottom:6px}
+.who{display:grid;gap:3px;min-width:0}
+.strip{display:block;width:100%;height:26px;shape-rendering:crispEdges}
+.strip .up{fill:var(--ink)}.strip .down{fill:var(--amber)}
+.strip .away{fill:none;stroke:var(--off-edge);stroke-width:2;stroke-dasharray:5 4;vector-effect:non-scaling-stroke}
+.strip .unknown{fill:var(--field)}
+.axis{display:flex;justify-content:space-between;font-size:13px;color:var(--label)}
+.empty{color:var(--label);border-top:1px solid var(--line);padding:14px 0 4px}
+
+.log{margin:8px -10px 0 0;padding-right:10px;height:0;min-height:100%;overflow-y:auto;scrollbar-color:#555553 transparent;scrollbar-width:thin}
+.log li{display:grid;grid-template-columns:48px 84px minmax(0,1fr) auto;gap:10px;border-top:1px solid var(--line);padding:5px 0;font-size:14px;align-items:baseline}
+.log .mono,.log .subject{color:var(--label)}
+.log .warn{color:var(--amber)}.log .bad{color:var(--red)}
+
+.top{display:grid;grid-template-columns:150px minmax(0,1fr) auto;gap:4px 18px;align-items:center}
+.top .art{width:150px;height:75px}
+.top h2{font-size:28px;letter-spacing:-.04em;line-height:1.15}
+.sent{display:grid;grid-template-columns:150px repeat(4,minmax(0,1fr));gap:14px;align-items:end;margin-top:8px}
+.sent .swatch{height:40px}
+.pair .mono{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis}
+.numbers{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:8px 0 10px}
+.inset{padding-left:62px;padding-right:8px}
+.inset .strip{height:20px}
+.plot{position:relative;height:110px;margin:10px 0 4px;background:var(--field);border-bottom:2px solid var(--ink)}
+.plot svg{position:absolute;inset:0 8px 0 62px;width:calc(100% - 70px);height:100%;overflow:visible}
+.plot line{stroke:#2a2a29;vector-effect:non-scaling-stroke}
+.plot path{stroke:var(--ink);stroke-width:7;stroke-linecap:round;vector-effect:non-scaling-stroke;fill:none}
+.plot span{position:absolute;left:8px;transform:translateY(-50%);font-size:13px;color:var(--label)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;margin-top:4px}
+.two>div:nth-last-child(2){border:0}
+
+.form{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
+.view .sheet>.form{margin-top:8px}
+.field{display:block;font-size:13px;color:var(--label);width:66px;flex:none}
+.field.wide{flex:1 1 100px;width:auto;min-width:100px}
+.field.pick{width:128px}
+.field input,.field select{display:block;width:100%;height:32px;margin-top:3px;padding:0 8px;font:500 14px Archivo,Arial,sans-serif;color:var(--ink);background:var(--field);border:1px solid var(--field-edge);border-radius:0;cursor:default;appearance:none}
+.field input.mono{font-family:"DM Mono",Consolas,monospace;cursor:text}
+.field input{cursor:text}
+.field select{padding-right:24px;background:var(--field) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='7'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23efeee9' stroke-width='2'/%3E%3C/svg%3E") right 8px center no-repeat}
+.field input:invalid,.field input.wrong{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red)}
+.channels{display:grid;grid-template-columns:repeat(30,1fr);gap:2px;margin:8px 0 12px}
+.channels i{font:500 13px/26px "DM Mono",Consolas,monospace;font-style:normal;text-align:center;background:var(--field);color:var(--off);overflow:hidden}
+.channels .ok{background:var(--ink);color:#111}.channels .warn{background:var(--amber);color:#111}.channels .bad{background:var(--red-fill);color:#fff}.channels .away{background:var(--line);color:var(--ink)}
+.channels .new{outline:2px solid var(--green);outline-offset:-2px;color:var(--green)}
+.channels .new.ok,.channels .new.warn,.channels .new.bad,.channels .new.away{outline-color:var(--red);color:inherit}
+.found{display:grid;grid-template-columns:96px 92px minmax(0,1fr);gap:12px;align-items:center;border-top:1px solid var(--line);padding:10px 0}
+.found:last-child{padding-bottom:0}
+
+/* At the bottom, in room the page always keeps free there, so nothing moves for it and all of the page can
+   still be reached under one that stays. The padding is a border, or a cut-off line would show in it. */
+.notice{--fill:var(--amber);position:fixed;z-index:2;bottom:max(10px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(calc(100vw - 20px),1280px);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;font-weight:700;color:#111;background:var(--fill);border:solid var(--fill);border-width:10px 16px}
+.notice.bad{--fill:var(--red-fill);color:#fff}
+.notice.ok{--fill:var(--green)}
+.lost .sheet{opacity:.45;pointer-events:none}
+
+.login{display:grid;place-items:center;min-height:100vh;padding:10px}
+.login form{width:300px;padding:22px 20px;display:grid;gap:14px}
+.login .field{width:auto}
+.login .button{width:100%}
+
+@media (max-width:900px){
+  .row,.columns{grid-template-columns:84px 136px 84px minmax(0,1fr);gap:12px}
+  .art{width:84px;height:42px}
+  .columns .axis span:nth-child(n+2):nth-child(-n+4){display:none}
+  .channels{grid-template-columns:repeat(15,1fr)}
+}
+@media (max-width:680px){
+  .notice{-webkit-line-clamp:3}
+  .app{grid-template:"nav" "main" "side" / minmax(0,1fr);padding-bottom:100px}
+  .view{display:none;visibility:visible}.view.on{display:grid}
+  .nav nav{grid-template-columns:1fr 1fr;margin:10px -8px -6px}
+  .nav a .mono{display:none}
+  .columns{display:none}
+  .row{grid-template-columns:84px minmax(0,1fr) 84px;gap:8px 12px}
+  .columns+.row{border:0;padding-top:0}
+  .columns~.empty{border:0;padding:0}
+  .row .strip{grid-column:1/-1;height:16px}
+  .top{grid-template-columns:110px minmax(0,1fr)}.top .art{width:110px;height:55px}
+  .top .buttons{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;margin-top:8px}
+  .sent{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.sent .swatch{grid-column:1/-1}
+  .numbers{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .two{grid-template-columns:1fr}.two>div:nth-last-child(2){border-bottom:1px solid var(--line)}
+  .found{grid-template-columns:84px minmax(0,1fr)}.found .form{grid-column:1/-1}
+  .button,.field input,.field select{height:40px}
+  .field input,.field select{font-size:16px}
+  .home .events{min-height:0}.log{height:auto;min-height:0;max-height:420px}
+  .log li{grid-template-columns:46px 76px minmax(0,1fr) auto}
+}
+@media (max-width:400px){.inset{padding-left:44px}.plot svg{left:44px;width:calc(100% - 52px)}.plot span{left:4px}}

@@ -7,12 +7,12 @@
 # systemd and dpkg: the config created from the example, ControllerMode = le
 # added to bluetoothd's config (and taken out again, and an admin's own
 # setting, or their deletion of it, left alone), the service enabled and
-# started, the journal format, a clean stop on SIGTERM, a configuration error
-# that fails once instead of restarting for ever, a crash that is restarted, an
-# upgrade (to the second package when given, else a reinstall, and from older
-# versions) that keeps the admin's edited config and respects a disabled unit,
-# then remove and purge. Run by the release workflow before anything is
-# published.
+# started, the web page and its changes to the config, the journal format, a
+# clean stop on SIGTERM, a configuration error that fails once instead of
+# restarting for ever, a crash that is restarted, an upgrade (to the second
+# package when given, else a reinstall, and from older versions) that keeps the
+# admin's edited config and respects a disabled unit, then remove and purge. Run
+# by the release workflow before anything is published.
 #
 # It purges the package at the end, so it refuses to run where neewer-bridge
 # is already installed. It needs no Bluetooth adapter: without one the service
@@ -143,6 +143,29 @@ while :; do
     sleep 1
 done
 ok "enabled, active, status: $STATUS"
+
+# --- the web page -----------------------------------------------------------------
+# It answers, and can change the config from inside the unit's sandbox, which
+# makes everything else read-only. What the admin wrote stays as it was.
+command -v curl >/dev/null || apt_install curl
+PAGE=http://127.0.0.1:8092
+LIGHT='{"mac":"D0:00:00:00:00:01","name":"Test light","universe":0,"address":1,"profile":"rgb"}'
+ask() { curl -sS -m 20 -o /dev/null -w '%{http_code}' -H 'X-Neewer-Bridge: 1' -d "$2" "$PAGE/api/$1"; }
+curl -fsS -m 20 "$PAGE/" | grep -q neewer || fail "no web page on $PAGE"
+[ "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -d "$LIGHT" "$PAGE/api/add")" = 403 ] || fail "the page takes orders from other sites"
+CODE=$(ask add "$LIGHT")
+[ "$CODE" = 200 ] || fail "adding a light on the page: $CODE"
+grep -q '^mac *= *"D0:00:00:00:00:01"' "$CONF" || fail "the light is not in $CONF"
+[ -z "$(diff "$EXAMPLE" "$CONF" | grep '^<')" ] || fail "the page changed more of $CONF than it added"
+[ "$(stat -c '%a %U' "$CONF")" = "644 root" ] || fail "$CONF is now $(stat -c '%a %U' "$CONF")"
+CODE=$(ask remove '{"mac":"D0:00:00:00:00:01"}')
+[ "$CODE" = 200 ] || fail "removing a light on the page: $CODE"
+grep -q 'D0:00:00:00:00:01' "$CONF" && fail "the light is still in $CONF"
+[ "$(ls -A /etc/neewer-bridge | wc -l)" = 2 ] || fail "left behind in /etc/neewer-bridge: $(ls -A /etc/neewer-bridge)"
+systemctl is-active --quiet "$UNIT" || fail "the service did not survive a change from the page"
+[ "$(prop NRestarts)" = 0 ] || fail "the service was restarted by a change from the page"
+cat "$EXAMPLE" > "$CONF"
+ok "web page: answers, adds and removes a light"
 
 # --- the journal ----------------------------------------------------------------
 # Everything arrives (the version banner)...

@@ -14,7 +14,7 @@
 # The Debian package does the copy for you: its config is
 # /etc/neewer-bridge/config.toml, created from this file on the first install
 # and never touched by an upgrade. Apply changes with
-# `systemctl restart neewer-bridge`.
+# `systemctl restart neewer-bridge`, or "restart bridge" on the web page.
 #
 # Launching `neewer-bridge` with no --config looks for `config.toml` beside the
 # executable first, then in the working directory (a bare `neewer-bridge` with
@@ -116,6 +116,20 @@ stale_link_recovery = "auto"
 mode         = "hold"
 timeout_secs = 0         # 0 = never act (hold); >0 = act after N seconds of silence
 
+[web]
+# The web page: how each light is doing, add/edit/remove lights, blink one to
+# find it, reconnect it, reset Bluetooth. It does not control the lights.
+# Changes made there are written to this file, and your comments stay.
+enabled  = true
+# Local IP to serve it on. 0.0.0.0 = every interface, 127.0.0.1 = only this machine.
+bind_ip  = "0.0.0.0"
+port     = 8092
+# Asked for before the page shows or does anything. Empty = no password: anyone on
+# your network can use the page. It is sent unencrypted, so it is no protection on
+# the internet. Without a password the page answers only to an IP address or a
+# local name, not to a public domain name.
+password = ""
+
 [logging]
 # Log verbosity + destinations. Console and file are independent — enable either
 # or both, but NOT neither: `console = false` with no `file` set installs no log
@@ -138,10 +152,11 @@ max_size_mb   = 10        # rotate the log file once it passes this size (min 1)
 max_files     = 5         # how many rotated files to keep, older are deleted (min 1)
 
 # --- Lights -----------------------------------------------------------------
-# Easiest: run `neewer-bridge add` (interactive) or `add --mac <MAC> --universe N
-# --address N`. It identifies the light's model from its BLE name and fills in
-# driver / profile / cct_min / cct_max automatically (see `neewer-bridge models`),
-# then appends a complete [[lights]] block to your config.toml.
+# Easiest: "add light" on the web page, or `neewer-bridge add` (interactive), or
+# `add --mac <MAC> --universe N --address N`. Each identifies the light's model
+# from its BLE name, fills in driver / profile / cct_min / cct_max (see
+# `neewer-bridge models`), and appends a complete [[lights]] block to your
+# config.toml.
 #
 # Or copy the template below into your config.toml by hand (uncomment and edit).
 # Add one [[lights]] block per fixture. With no lights configured, the bridge

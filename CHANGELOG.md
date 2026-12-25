@@ -5,10 +5,12 @@ Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic
 Versioning](https://semver.org/). Each section here is also that release's
 notes on GitHub.
 
-## [1.12.0] - 2026-12-23
+## [1.12.0] - 2026-12-24
 
 ### Added
 
+- A web page on port 8092: see how your lights are doing, add, move, rename or remove them, blink one to find it, reconnect it, reset Bluetooth.
+- Heads up: the page is on by default and anyone on your network can open it. Set a password or turn it off under `[web]`.
 - `[ble] adapter` takes an adapter's address, and `adapters` shows them.
 - `ota` refuses a firmware file named for another model. `--ignore-model` overrides it.
 
@@ -16,6 +18,7 @@ notes on GitHub.
 
 - Heads up: if `[ble] adapter` names an adapter that isn't there, the bridge no longer uses a different one. The service waits for it.
 - Adapter resets are rationed, so one bad light can't keep dropping the rest.
+- A light that keeps failing to connect is tried less often while others are connected, so it bothers them less.
 - The log repeats itself a lot less.
 
 ### Fixed
@@ -24,14 +27,14 @@ notes on GitHub.
 - With no lights set up, the bridge leaves the adapter alone.
 - With two or more adapters, it uses the same one every time.
 - Stopping takes a second or two instead of up to 30.
-- Weak lights reconnect faster.
+- A failed connect no longer hangs for 30 seconds.
 - Lights come back sooner after the adapter hangs, and also when it hears them but can't get through to any.
 - A bluetoothd that stops answering gets restarted.
 - Lights can't flash back on while the failsafe has them off.
 - A lost D-Bus connection gets replaced.
 - ArtNet gear that sends the same sequence number every time works.
 - The .deb leaves `ControllerMode` alone once you've deleted or changed it.
-- Lots of small fixes: hues could be a degree off, `add` hides lights you already have, `ota` gives up when a light keeps asking for the same data, `test` spaces out its frames, stopping a command with Ctrl-C lets go of the light, merged lights stay as they were through a restart.
+- Lots of small fixes: hues could be a degree off, `add` hides lights you already have, `ota` gives up when a light keeps asking for the same data, `test` spaces out its frames, stopping a command with Ctrl-C lets go of the light, merged lights stay as they were through a restart, scans keep out of the way of an adapter reset.
 
 ## [1.11.2] - 2026-12-09
 

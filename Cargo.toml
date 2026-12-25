@@ -34,10 +34,19 @@ uuid = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# Changes one light in the config file and leaves the rest of it, comments
+# included, as it was. Already in the tree: it is what `toml` is built on.
+toml_edit = "0.22"
+serde_json = "1"
 # Errors + logging (debuggability)
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+# The web page's HTTP server, and the randomness for its login cookie
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+getrandom = "0.3"
 # Non-blocking file logging + size-based rotation (long-lived daemon)
 tracing-appender = "0.2"
 file-rotate = "0.7"

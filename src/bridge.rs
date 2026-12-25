@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{self, normalize_mac, parse_mac, Config, FailsafeMode, LightCfg};
+use crate::control::{Control, Handle, Mailbox, Order};
 use crate::desired::{Desired, Wanted};
 use crate::light::{self, LightActor};
 use crate::links::{self, KernelLinks};
@@ -35,7 +37,8 @@ use crate::outage::Outages;
 use crate::profile::{extract_slice, map_dmx, CctRange, Profile};
 use crate::recovery::{Problem, Recovery, RecoveryMode, Request, SharedHistory, StepOutcome};
 use crate::scan::{self, ScanCoordinator};
-use crate::{ble, clock, controller, hci, sdnotify, shutdown};
+use crate::status::{Phase, Status, Tone};
+use crate::{ble, clock, controller, hci, sdnotify, shutdown, web};
 
 /// How often the service status line (`systemctl status`) is refreshed.
 const STATUS_EVERY: Duration = Duration::from_secs(5);
@@ -110,6 +113,9 @@ struct Sink {
     profile: Profile,
     cct: CctRange,
     desired: Arc<Desired>,
+    mac: String,
+    /// Told the values the light is given, for the web page.
+    status: Arc<Status>,
     /// Its channels are past the end of the data that arrives. Logged when that
     /// starts and when it ends: a wrong address looks just like a dead light.
     starved: AtomicBool,
@@ -134,6 +140,7 @@ impl Sink {
         if self.starved.swap(false, Ordering::Relaxed) {
             info!(light = %self.label, "DMX data now covers this light's channels again");
         }
+        self.status.dmx(&self.mac, slice);
         let state = map_dmx(self.profile, slice, self.cct);
         match cause {
             Cause::Packet { .. } => self.desired.from_packet(state),
@@ -143,7 +150,7 @@ impl Sink {
 }
 
 /// How [`run`] behaves at its first start.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     /// With no Bluetooth adapter at the first start, wait for one to appear
     /// instead of failing. Off for an interactive run, where "no adapter" is
@@ -151,6 +158,9 @@ pub struct RunOptions {
     /// can start before the adapter exists — a USB-over-network dongle (the
     /// SEH box on the test rig) attaches some seconds after boot.
     pub wait_for_adapter: bool,
+    /// The file the config came from: where the web page's changes go, and what
+    /// is read again when it asks for a restart. `None`: it can do neither.
+    pub config_path: Option<PathBuf>,
 }
 
 /// What outlives an internal restart of the bridge.
@@ -163,6 +173,8 @@ struct Kept {
     /// hand out new ones.
     resets: SharedHistory,
     outages: Outages,
+    /// Lights taken out of the config, whose links the next run lets go.
+    released: Vec<String>,
     /// What each console last sent, and the `[artnet]` section that is for.
     merger: Option<(config::ArtNet, SharedMerger)>,
 }
@@ -178,6 +190,105 @@ impl Kept {
     }
 }
 
+/// The web page's view of the bridge, and its way in. They outlive every run
+/// too: a bridge that waits, or fails, is what the page is for.
+struct Page {
+    status: Arc<Status>,
+    control: Arc<Control>,
+    /// The server, once it runs.
+    server: Option<Abort>,
+}
+
+/// Aborts its task when dropped.
+struct Abort(tokio::task::AbortHandle);
+
+impl Drop for Abort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Page {
+    fn new(cfg: &Config, path: Option<PathBuf>, resets: SharedHistory) -> Self {
+        let status = Arc::new(Status::new(clock::now(), resets));
+        let control = Control::new(path, status.clone(), cfg.web.clone());
+        let page = Self { status, control, server: None };
+        page.show_lights(cfg);
+        page
+    }
+
+    fn show_lights(&self, cfg: &Config) {
+        let lights: Vec<_> = cfg.lights.iter().cloned().zip(light_labels(&cfg.lights)).collect();
+        self.status.set_lights(&lights, clock::now());
+    }
+
+    /// Serve the page from now on.
+    fn open(&mut self) {
+        if self.server.is_none() {
+            let task = tokio::spawn(serve_page(self.status.clone(), self.control.clone()));
+            self.server = Some(Abort(task.abort_handle()));
+        }
+    }
+
+    fn phase(&self, phase: Phase) {
+        self.status.set_phase(phase, clock::now());
+    }
+
+    fn event(&self, tone: Tone, subject: &str, kind: &'static str, text: &str) {
+        self.status.event(tone, subject, kind, text, clock::now());
+    }
+}
+
+/// Serve the web page until aborted. It has no business ending, so if it does it
+/// is started again; the lights carry on regardless.
+async fn serve_page(status: Arc<Status>, control: Arc<Control>) {
+    loop {
+        let served = tokio::spawn(web::serve(web::App::new(status.clone(), control.clone()), control.web_settings()));
+        // Aborted with this task, not left behind.
+        let _abort = Abort(served.abort_handle());
+        let how = served.await;
+        error!(
+            ended = ?how.err().map(|e| e.to_string()),
+            "the web page's server stopped — starting it again; the lights are not affected"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Take over the config an order brings. A light that is gone from it takes its
+/// state with it; one that comes back later starts afresh.
+fn follow(order: Order, cfg: &mut Config, kept: &mut Kept, page: &Page) {
+    info!(reason = %order.why, lights = order.cfg.lights.len(), "starting over with the config as it is now");
+    let logging = |c: &Config| toml::to_string(&c.logging).unwrap_or_default();
+    if logging(&order.cfg) != logging(cfg) {
+        warn!("[logging] has changed too, but only a restart of the whole program applies that");
+    }
+    let released = cfg.lights.iter().map(|l| normalize_mac(&l.mac));
+    kept.released.extend(released);
+    *cfg = order.cfg;
+    let ours = |mac: &[u8; 6]| cfg.lights.iter().any(|l| parse_mac(&l.mac).is_ok_and(|m| m == *mac));
+    kept.wanted.retain(|mac, _| ours(mac));
+    kept.outages.lock().unwrap_or_else(|p| p.into_inner()).retain(|mac, _| ours(mac));
+    kept.released.retain(|mac| !parse_mac(mac).is_ok_and(|m| ours(&m)));
+    page.show_lights(cfg);
+}
+
+/// How a run ended.
+enum Ended {
+    /// Ctrl-C or SIGTERM.
+    Stopped,
+    Failed(anyhow::Error),
+    /// The web page changed the config, or asked for a restart.
+    Ordered(Box<Order>),
+}
+
+/// Why the wait for an adapter is over.
+enum Waited {
+    Adapter,
+    Stop,
+    Ordered(Box<Order>),
+}
+
 /// Run the bridge until Ctrl-C or SIGTERM.
 ///
 /// If the FIRST start fails, that is the user's to fix (a bad config, a port in
@@ -185,7 +296,7 @@ impl Kept {
 /// [`RunOptions::wait_for_adapter`] waits for an adapter. After that it never
 /// gives up: whatever fails is logged, and everything is started again after a
 /// pause ([`RestartPolicy`]).
-pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
+pub async fn run(mut cfg: Config, opts: RunOptions) -> Result<()> {
     // Everything below relies on what this checks, and `run` is public.
     cfg.validate().context("invalid bridge configuration")?;
     // From here on a stop request is noted whenever it comes.
@@ -194,30 +305,50 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
     let mut stack = ble::BleStack::new();
     let mut policy = RestartPolicy::default();
     let mut kept = Kept::default();
+    let mut page = Page::new(&cfg, opts.config_path, kept.resets.clone());
     let mut attempt: u32 = 0;
+    // Since the start, or the last failure. A change made on the web page starts a
+    // new run too, but counting from there would make failures hours apart look
+    // like a crash loop.
+    let mut well_since = clock::now();
+    // The config changed while waiting for an adapter: looking for one again is no
+    // new failure.
+    let mut changed_while_waiting = false;
     loop {
         attempt += 1;
-        let started_at = clock::now();
         let started = tokio::select! {
-            started = start(&cfg, &mut stack, attempt, &mut kept) => started,
+            started = start(&cfg, &mut stack, attempt, &mut kept, &page) => started,
             signal = shutdown::requested() => {
                 info!("{signal} received while starting — exiting");
                 return Ok(());
             }
         };
-        let outcome = match started {
+        let e = match started {
             Ok(mut running) => {
                 sdnotify::ready();
-                let ended = running.serve().await;
+                page.open();
+                kept.released.clear();
+                let ended = running.serve(&page.control).await;
                 kept.wanted = running.wanted();
+                page.control.set_handle(None);
+                page.phase(match &ended {
+                    Ended::Failed(e) => Phase::Failed(one_line(e)),
+                    Ended::Stopped | Ended::Ordered(_) => Phase::Restarting,
+                });
                 running.shutdown().await;
-                ended
+                match ended {
+                    Ended::Stopped => return Ok(()),
+                    Ended::Failed(e) => e,
+                    Ended::Ordered(order) => {
+                        follow(*order, &mut cfg, &mut kept, &page);
+                        continue;
+                    }
+                }
             }
             Err(e) if attempt == 1 && !(opts.wait_for_adapter && ble::is_no_adapter(&e)) => return Err(e),
-            Err(e) if attempt == 1 => Err(e),
-            Err(e) => Err(e.context("bridge restart failed")),
+            Err(e) if attempt == 1 => e,
+            Err(e) => e.context("bridge restart failed"),
         };
-        let Err(e) = outcome else { return Ok(()) };
         // Whatever it was, start over on a new platform session. A dead one is
         // never repaired by itself, and does not always say that it is dead.
         stack.rebuild();
@@ -225,22 +356,41 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
         if ble::is_no_adapter(&e) {
             // For a service that starts before its adapter is there, waiting is
             // the normal thing.
-            if attempt == 1 {
+            let news = !std::mem::take(&mut changed_while_waiting);
+            if !news {
+                debug!(error = %error, "still no usable Bluetooth adapter");
+            } else if attempt == 1 {
                 warn!(error = %error, "no usable Bluetooth adapter yet — waiting for one to appear");
             } else {
                 error!(error = %error, attempt, "bridge failed — no usable Bluetooth adapter; waiting for one to appear");
             }
-            if !wait_for_adapter(&mut stack, &cfg, &kept).await {
-                return Ok(());
+            page.open();
+            page.phase(Phase::NoAdapter);
+            if news && attempt > 1 {
+                page.event(Tone::Bad, "bluetooth", "adapter", "the adapter is gone");
             }
+            match wait_for_adapter(&mut stack, &cfg, &kept, &page.control).await {
+                Waited::Stop => return Ok(()),
+                Waited::Adapter => page.event(Tone::Plain, "bluetooth", "adapter", "the adapter is there"),
+                Waited::Ordered(order) => {
+                    follow(*order, &mut cfg, &mut kept, &page);
+                    changed_while_waiting = true;
+                }
+            }
+            well_since = clock::now();
             continue;
         }
-        let delay = policy.next_delay(clock::now().saturating_duration_since(started_at));
+        let delay = policy.next_delay(clock::now().saturating_duration_since(well_since));
         error!(error = %error, attempt, retry_in_secs = delay.as_secs(), "bridge failed — restarting");
         sdnotify::status(&format!("restarting in {} s after a failure: {error}", delay.as_secs()));
-        if !pause(delay, "to restart").await {
-            return Ok(());
+        page.phase(Phase::Failed(error.clone()));
+        page.event(Tone::Bad, "bridge", "failed", &format!("failed: {error}"));
+        tokio::select! {
+            go = pause(delay, "to restart") => if !go { return Ok(()) },
+            // Somebody has changed the config, or wants it tried now.
+            order = page.control.ordered() => follow(order, &mut cfg, &mut kept, &page),
         }
+        well_since = clock::now();
     }
 }
 
@@ -292,9 +442,9 @@ const ADAPTER_POLLS_PER_SESSION: u32 = 6;
 /// says that there is none.
 const DAEMON_SILENT_AFTER: Duration = Duration::from_secs(60);
 
-/// Wait until the platform lists the configured adapter. Returns `false` on a
-/// stop request.
-async fn wait_for_adapter(stack: &mut ble::BleStack, cfg: &Config, kept: &Kept) -> bool {
+/// Wait until the platform lists the configured adapter, a stop is requested, or
+/// the config changes.
+async fn wait_for_adapter(stack: &mut ble::BleStack, cfg: &Config, kept: &Kept, control: &Control) -> Waited {
     // For systemd this is up: the bridge is doing exactly what it should.
     sdnotify::ready();
     sdnotify::status("waiting for a Bluetooth adapter — no light is being driven");
@@ -311,8 +461,9 @@ async fn wait_for_adapter(stack: &mut ble::BleStack, cfg: &Config, kept: &Kept) 
         Arc::default(),
     );
     loop {
-        if !pause(ADAPTER_POLL, "for a Bluetooth adapter").await {
-            return false;
+        tokio::select! {
+            go = pause(ADAPTER_POLL, "for a Bluetooth adapter") => if !go { return Waited::Stop },
+            order = control.ordered() => return Waited::Ordered(Box::new(order)),
         }
         let began = clock::now();
         let looked = tokio::select! {
@@ -320,7 +471,7 @@ async fn wait_for_adapter(stack: &mut ble::BleStack, cfg: &Config, kept: &Kept) 
             signal = shutdown::requested() => {
                 info!("{signal} received while waiting for a Bluetooth adapter — exiting");
                 sdnotify::stopping();
-                return false;
+                return Waited::Stop;
             }
         };
         silent_from = match &looked {
@@ -330,7 +481,7 @@ async fn wait_for_adapter(stack: &mut ble::BleStack, cfg: &Config, kept: &Kept) 
         match looked {
             Ok(true) => {
                 info!(waited_secs = waited().as_secs(), "the Bluetooth adapter is present — restarting the bridge");
-                return true;
+                return Waited::Adapter;
             }
             Ok(false) => failed = 0,
             // bluetoothd is down, or this session is dead. The two look alike,
@@ -398,14 +549,16 @@ impl Running {
         self.lights.iter().map(|(mac, desired)| (*mac, desired.wanted())).collect()
     }
 
-    /// Serve until a stop is requested (`Ok`) or a task ends (`Err`).
-    async fn serve(&mut self) -> Result<()> {
+    /// Serve until a stop is requested, a task ends, or there is an order to start
+    /// over.
+    async fn serve(&mut self, control: &Control) -> Ended {
         tokio::select! {
-            Some(ended) = self.actors.join_next() => Err(match ended {
+            order = control.ordered() => Ended::Ordered(Box::new(order)),
+            Some(ended) = self.actors.join_next() => Ended::Failed(match ended {
                 Ok(light) => anyhow::anyhow!("light actor for {light} exited unexpectedly"),
                 Err(e) => anyhow::Error::from(e).context("a light actor panicked"),
             }),
-            Some(ended) = self.background.join_next() => Err(match ended {
+            Some(ended) = self.background.join_next() => Ended::Failed(match ended {
                 Ok(BackgroundExit { task, reason: Some(reason) }) => anyhow::anyhow!("{task}: {reason}"),
                 Ok(BackgroundExit { task, reason: None }) => anyhow::anyhow!("{task} task exited unexpectedly"),
                 Err(e) => anyhow::Error::from(e).context("a background task panicked"),
@@ -414,11 +567,11 @@ impl Running {
                 info!("{signal} received — shutting down");
                 info!("shutdown: failsafe = {} (lights keep their last commanded state)", self.failsafe_mode);
                 sdnotify::stopping();
-                Ok(())
+                Ended::Stopped
             }
             ended = &mut self.listener => {
                 self.listener_done = true;
-                Err(match ended {
+                Ended::Failed(match ended {
                     Ok(Ok(())) => anyhow::anyhow!("ArtNet listener ended unexpectedly"),
                     Ok(Err(e)) => e.context("ArtNet listener failed"),
                     Err(e) => anyhow::Error::from(e).context("ArtNet listener task panicked"),
@@ -497,6 +650,88 @@ async fn stack_watchdog(watch: AdapterWatch) -> String {
     }
 }
 
+/// How often the web page's view of the lights is brought up to date.
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(5);
+/// How often each connected light's signal strength is read: often while
+/// somebody has the page open, else only enough for the day's plot.
+const SIGNAL_WATCHED: Duration = Duration::from_secs(10);
+const SIGNAL_UNWATCHED: Duration = Duration::from_secs(300);
+
+/// Keep the web page's view of things current: the history, the controller
+/// checks' verdicts, and (Linux) the lights' signal strengths.
+async fn housekeeping(status: Arc<Status>, health: Arc<controller::Health>, index: Option<u16>) {
+    let mut tick = interval(HOUSEKEEPING_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut read_at: Option<Instant> = None;
+    let mut readable = cfg!(target_os = "linux");
+    loop {
+        tick.tick().await;
+        let stalled = health.stalled.load(Ordering::Relaxed);
+        status.tick(clock::now());
+        status.set_health(stalled, health.discovery_stuck.load(Ordering::Relaxed));
+        let every = if status.watched() { SIGNAL_WATCHED } else { SIGNAL_UNWATCHED };
+        // A controller that is not answering has enough to do.
+        let Some(index) = index.filter(|_| readable && !stalled) else { continue };
+        if read_at.is_some_and(|t| clock::now().saturating_duration_since(t) < every) {
+            continue;
+        }
+        let lights = status.connected_lights();
+        if lights.is_empty() {
+            continue;
+        }
+        read_at = Some(clock::now());
+        for mac in lights {
+            let Ok(bytes) = parse_mac(&mac) else { continue };
+            match hci::link_signal(index, bytes).await {
+                Ok(Some(dbm)) => status.signal(&mac, dbm, clock::now()),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    info!("not allowed to read signal strengths; the web page shows the one from each connect");
+                    readable = false;
+                    break;
+                }
+                Err(e) => {
+                    debug!(mac = %mac, error = %e, "could not read a signal strength");
+                    // One slow answer is one too many to wait for five times.
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Let go of the links to lights that are no longer in the config: nobody else
+/// will, and a light that stays connected cannot be found, or used by the
+/// phone app. Also of one that is not connected: the last run may have been in
+/// the middle of connecting to it, and that goes on without anybody waiting for
+/// it, until somebody disconnects.
+async fn release(adapter: Adapter, recovery: Arc<Recovery>, macs: Vec<String>) {
+    // Not in the middle of a reset.
+    recovery.step_over().await;
+    for mac in macs {
+        let light = match ble::find_scanned(&adapter, &mac).await {
+            Ok(Some((light, _, _))) => light,
+            Ok(None) => continue,
+            Err(e) => {
+                debug!(mac = %mac, error = %one_line(&e), "could not look for a light to let go of");
+                continue;
+            }
+        };
+        let up = ble::is_connected(&light).await;
+        match ble::disconnect_outcome(&light).await {
+            ble::DisconnectOutcome::Hung => {
+                warn!(mac = %mac, "a light that is no longer in the config may still be connected: no answer to the disconnect")
+            }
+            ble::DisconnectOutcome::Done if up => info!(mac = %mac, "let go of a light that is no longer in the config"),
+            ble::DisconnectOutcome::Done => {}
+            // "Not connected", nearly always.
+            ble::DisconnectOutcome::Failed(e) => {
+                debug!(mac = %mac, error = %one_line(&e), "nothing to let go of at a light that is no longer in the config")
+            }
+        }
+    }
+}
+
 /// Keep the service status line current: sent only when it changes.
 async fn report_status(scan: Arc<ScanCoordinator>, total: usize, health: Arc<controller::Health>) {
     let mut tick = interval(STATUS_EVERY);
@@ -521,7 +756,7 @@ async fn report_status(scan: Arc<ScanCoordinator>, total: usize, health: Arc<con
 /// overrides the count, which would still say the lights are connected.
 fn status_line(connected: usize, total: usize, controller_stalled: bool, discovery_stuck: bool) -> String {
     let count = match total {
-        0 => return "running — no lights configured; add some to the config, then restart".into(),
+        0 => return "running — no lights configured; add some on the web page or in the config".into(),
         _ if controller_stalled => return "Bluetooth controller stalled — no light is being reached".into(),
         1 => format!("running — {connected} of 1 light connected"),
         _ => format!("running — {connected} of {total} lights connected"),
@@ -534,7 +769,14 @@ fn status_line(connected: usize, total: usize, controller_stalled: bool, discove
 }
 
 /// Start everything.
-async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut Kept) -> Result<Running> {
+async fn start(
+    cfg: &Config,
+    stack: &mut ble::BleStack,
+    attempt: u32,
+    kept: &mut Kept,
+    page: &Page,
+) -> Result<Running> {
+    let status = &page.status;
     if attempt > 1 {
         info!(attempt, "restarting the bridge");
     }
@@ -555,6 +797,11 @@ async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut
     let recovery =
         Arc::new(Recovery::new(mode, adapter_id.clone(), kept.resets.clone(), scan.clone(), links.clone()));
     let heard = Arc::new(hci::Heard::new(macs.iter().copied()));
+    status.set_heard(Some(heard.clone()));
+    status.set_adapter(&adapter_id, &ble::adapter_name(&adapter_id));
+    if !kept.released.is_empty() {
+        tokio::spawn(release(adapter.clone(), recovery.clone(), kept.released.clone()));
+    }
 
     let mut background: JoinSet<BackgroundExit> = JoinSet::new();
     {
@@ -571,6 +818,8 @@ async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut
     } else if cfg!(target_os = "linux") {
         watch_controller(&mut background, &adapter_id, &macs, &scan, &recovery, &links, &heard, &health);
     }
+    let keep = housekeeping(status.clone(), health.clone(), hci::hci_index(&adapter_id));
+    forever(&mut background, "web page housekeeping", keep);
     // The one task here that is meant to end: that is how it asks for a restart.
     let watch = AdapterWatch { manager, adapter: adapter.clone(), id: adapter_id };
     background.spawn(async move {
@@ -583,34 +832,42 @@ async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut
 
     let shared = light::Shared {
         adapter: adapter.clone(),
-        scan,
-        recovery,
+        scan: scan.clone(),
+        recovery: recovery.clone(),
         heard,
         links,
         outages: kept.outages.clone(),
         flush_hz: cfg.ble.flush_hz,
         probe_secs: cfg.ble.probe_secs,
         refresh_secs: cfg.ble.refresh_secs,
+        status: status.clone(),
     };
     let hold_until = clock::now() + PACKET_GRACE;
     let labels = light_labels(&cfg.lights);
     let mut actors: JoinSet<String> = JoinSet::new();
     let mut universes: HashMap<u16, Vec<Arc<Sink>>> = HashMap::new();
     let mut lights = Vec::with_capacity(cfg.lights.len());
+    let mut mailboxes = HashMap::with_capacity(cfg.lights.len());
     for ((light, label), mac) in cfg.lights.iter().zip(labels).zip(macs) {
         let profile = Profile::parse(&light.profile).expect("validated profile");
         announce(light, &label, profile);
         let desired = Desired::starting_at(kept.wanted.get(&mac).copied().unwrap_or_else(|| Wanted::baseline(light)));
         lights.push((mac, desired.clone()));
+        let key = normalize_mac(&light.mac);
+        status.set_desired(&key, desired.clone());
+        let mailbox = Arc::new(Mailbox::default());
+        mailboxes.insert(key.clone(), mailbox.clone());
         universes.entry(light.universe).or_default().push(Arc::new(Sink {
             label: label.clone(),
             address: light.address,
             profile,
             cct: CctRange { min: light.cct_min, max: light.cct_max },
             desired: desired.clone(),
+            mac: key,
+            status: status.clone(),
             starved: AtomicBool::new(false),
         }));
-        let actor = LightActor::new(light.clone(), label.clone(), desired, hold_until, shared.clone());
+        let actor = LightActor::new(light.clone(), label.clone(), desired, hold_until, shared.clone(), mailbox);
         actors.spawn(async move {
             actor.run().await;
             label
@@ -632,12 +889,18 @@ async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut
     // Only the universes a light is patched to are merged. ArtNet for others is
     // often broadcast on the same network.
     let interest = merge::Interest::only(universes.keys());
+    let view = status.clone();
     let listener = tokio::spawn(async move {
         merge::serve_all(
             bound,
             merger,
             interest,
-            move |_, _, _, pkt| note_artnet(&clocks, pkt.port_address, base.elapsed().as_millis() as u64),
+            move |_, _, src, pkt| {
+                if clocks.contains_key(&pkt.port_address) {
+                    view.artnet(src.ip(), clock::now());
+                }
+                note_artnet(&clocks, pkt.port_address, base.elapsed().as_millis() as u64);
+            },
             move |port_address, data, cause| {
                 for sink in universes.get(&port_address).into_iter().flatten() {
                     sink.dispatch(data, cause);
@@ -656,6 +919,8 @@ async fn start(cfg: &Config, stack: &mut ble::BleStack, attempt: u32, kept: &mut
         stale_link_recovery = %mode,
         "bridge running — press Ctrl-C to stop"
     );
+    page.control.set_handle(Some(Handle { adapter: adapter.clone(), recovery, scan, lights: mailboxes }));
+    page.phase(Phase::Running);
     Ok(Running {
         actors,
         background,
@@ -827,6 +1092,8 @@ mod tests {
             profile,
             cct: CctRange::default(),
             desired: Desired::starting_at(Wanted::baseline(&cfg_light("AA:BB:CC:DD:EE:01", None))),
+            mac: String::new(),
+            status: Arc::default(),
             starved: AtomicBool::new(false),
         })
     }
@@ -844,6 +1111,26 @@ mod tests {
             cct_max: 56,
             cmd_type: 2,
         }
+    }
+
+    #[test]
+    fn a_new_config_lets_go_of_the_lights_that_are_not_in_it() {
+        let (a, b) = ("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02");
+        let with = |macs: &[&str]| Config { lights: macs.iter().map(|m| cfg_light(m, None)).collect(), ..Config::default() };
+        let mut cfg = with(&[a, b]);
+        let mut kept = Kept::default();
+        for l in &cfg.lights {
+            kept.wanted.insert(parse_mac(&l.mac).unwrap(), Wanted::baseline(l));
+        }
+        let page = Page::new(&cfg, None, kept.resets.clone());
+        let mut order = |macs: &[&str]| {
+            follow(Order { cfg: with(macs), why: "test".into() }, &mut cfg, &mut kept, &page);
+            (kept.released.clone(), kept.wanted.len(), page.status.label(b).is_some())
+        };
+        assert_eq!(order(&[&a.to_lowercase()]), (vec![b.to_string()], 1, false));
+        // Back before a run could let it go: it stays, and starts afresh.
+        assert_eq!(order(&[a, b]), (vec![], 1, true));
+        assert_eq!(order(&[a, b]), (vec![], 1, true));
     }
 
     #[test]

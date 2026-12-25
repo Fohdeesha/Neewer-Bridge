@@ -48,6 +48,9 @@ WorkingDirectory=/var/log/neewer-bridge
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
+# The web page writes the lights added, changed and removed there to the config.
+# The "-": a config directory that is not there must not stop the service.
+ReadWritePaths=-/etc/neewer-bridge
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

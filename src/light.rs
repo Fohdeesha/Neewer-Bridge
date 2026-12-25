@@ -37,6 +37,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::ble::{self, ConnectError, DisconnectOutcome, LinkState, NeewerChars, NotifyStream};
 use crate::clock;
 use crate::config::{parse_mac, LightCfg};
+use crate::control::{LightCmd, Mailbox};
 use crate::desired::Desired;
 use crate::driver::Driver;
 use crate::hci::Heard;
@@ -49,6 +50,7 @@ use crate::protocol::replies::{self, Reply};
 use crate::protocol::{queries, LightState, Mode};
 use crate::recovery::{Check, Outcome, Problem, Recovery, Request, StepOutcome, ASK_WITHIN};
 use crate::scan::{Hurry, ScanCoordinator, SearchGuard};
+use crate::status::Status;
 
 /// How often a light the platform does not list is looked for among what the
 /// scan has found.
@@ -69,6 +71,8 @@ const MAX_PROBE_FAILURES: u32 = 3;
 /// How often a session compares the kernel's view of its link with the
 /// platform's.
 const LINK_CHECK: Duration = Duration::from_secs(5);
+/// A link younger than this is not dropped to be made again.
+const SETTLED: Duration = Duration::from_secs(5);
 /// How often a light parked on a stale record looks whether it has cleared.
 const STALE_RECHECK: Duration = Duration::from_secs(60);
 
@@ -95,6 +99,8 @@ pub struct Shared {
     /// `[ble] refresh_secs`: repeat an unchanged steady state this often (0 =
     /// never).
     pub refresh_secs: u64,
+    /// Told how the light is doing, for the web page.
+    pub status: Arc<Status>,
 }
 
 /// One light's task.
@@ -109,6 +115,8 @@ pub struct LightActor {
     /// send the state the light started from (see [`holds_back`]).
     hold_until: Instant,
     shared: Shared,
+    /// What the web page wants of this light.
+    wishes: Arc<Mailbox>,
     /// Attempts in a row that led to no session [`WORTH_HAVING`].
     failed: u32,
     /// For lines that would otherwise repeat with every attempt.
@@ -132,6 +140,19 @@ enum End {
     Failed(anyhow::Error),
     /// The platform still says connected, the kernel has no link.
     HalfClosed(HalfClosed),
+    /// Somebody wants it connected again ([`LightCmd::Reconnect`]).
+    Asked,
+}
+
+/// What a session leaves for the light's task to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// Let the link go, and connect again after a pause.
+    Pause,
+    /// The same without the pause.
+    AtOnce,
+    /// The platform's record is stale: wait for it to clear.
+    Park,
 }
 
 impl From<anyhow::Error> for End {
@@ -141,9 +162,33 @@ impl From<anyhow::Error> for End {
 }
 
 impl LightActor {
-    pub fn new(cfg: LightCfg, label: String, desired: Arc<Desired>, hold_until: Instant, shared: Shared) -> Self {
+    pub fn new(
+        cfg: LightCfg,
+        label: String,
+        desired: Arc<Desired>,
+        hold_until: Instant,
+        shared: Shared,
+        wishes: Arc<Mailbox>,
+    ) -> Self {
         let mac = parse_mac(&cfg.mac).expect("validated mac");
-        Self { cfg, mac, label, desired, hold_until, shared, failed: 0, repeats: Repeats::default(), said_gone: true }
+        Self { cfg, mac, label, desired, hold_until, shared, wishes, failed: 0, repeats: Repeats::default(), said_gone: true }
+    }
+
+    /// Sleep, unless a reconnect is asked for (`true`): there is no use in
+    /// waiting then. A blink cannot be done without a link, and its question is
+    /// dropped, which is an answer.
+    async fn sleep_or_asked(&self, dur: Duration) -> bool {
+        let deadline = tokio::time::sleep(dur);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return false,
+                cmd = self.wishes.next() => match cmd {
+                    LightCmd::Reconnect => return true,
+                    LightCmd::Blink(_) => {}
+                },
+            }
+        }
     }
 
     /// Connect and serve, over and over. Never returns.
@@ -157,6 +202,12 @@ impl LightActor {
             self.check_outage().await;
             let guard = search.get_or_insert_with(|| self.shared.scan.search(Hurry::No));
             let found = self.find(guard).await;
+            if self.shared.recovery.step_over().await {
+                // What was found before a reset may be gone after it.
+                tokio::time::sleep(jitter(self.mac, attempt)).await;
+                continue;
+            }
+            self.shared.status.found(&self.cfg.mac, &found.name, clock::now());
             // The name is not always known yet when the light is found by its
             // MAC, and `driver = "auto"` tells a Home light by it.
             let name = if found.name.is_empty() { self.cfg.name.as_deref().unwrap_or("") } else { &found.name };
@@ -167,16 +218,16 @@ impl LightActor {
             } else {
                 info!(light = %self.label, ble_name = %found.name, driver = driver.label(), rssi = ?found.rssi, "connecting");
             }
-            let mut half_closed = false;
+            let mut then = Then::Pause;
             self.failed += 1;
             match ble::connect_and_verify(&found.peripheral).await {
                 Ok(chars) => {
                     search = None;
-                    half_closed = self.serve(&found, &chars, &driver).await;
+                    then = self.serve(&found, &chars, &driver).await;
                 }
                 Err(e) => self.connect_failed(&e),
             }
-            if half_closed {
+            if then == Then::Park {
                 // No disconnect: with no link behind the record, BlueZ may
                 // never answer one.
                 self.parked(&found.peripheral).await;
@@ -184,15 +235,20 @@ impl LightActor {
                 search = None;
                 self.parked(&found.peripheral).await;
             }
+            if then == Then::AtOnce {
+                self.failed = 0;
+                continue;
+            }
             let backoff = backoff(self.failed, self.shared.scan.connected() > 0) + jitter(self.mac, attempt);
             debug!(light = %self.label, failed = self.failed, backoff_secs = backoff.as_secs_f32(), "reconnecting after a pause");
-            tokio::time::sleep(backoff).await;
+            if self.sleep_or_asked(backoff).await {
+                self.failed = 0;
+            }
         }
     }
 
-    /// Run a session to its end. Returns whether it left the platform's record
-    /// stale.
-    async fn serve(&mut self, found: &Found, chars: &NeewerChars, driver: &Driver) -> bool {
+    /// Run a session to its end.
+    async fn serve(&mut self, found: &Found, chars: &NeewerChars, driver: &Driver) -> Then {
         self.connected();
         let live = self.shared.scan.begin_session();
         let began = clock::now();
@@ -211,6 +267,15 @@ impl LightActor {
             self.repeats.clear();
         }
         match end {
+            End::Asked => self.shared.status.hung_up(&self.cfg.mac, now),
+            _ => self.shared.status.dropped(&self.cfg.mac, now),
+        }
+        match end {
+            End::Asked => {
+                self.said_gone = true;
+                info!(light = %self.label, lasted_secs, "dropping the link to connect again, as asked");
+                Then::AtOnce
+            }
             End::HalfClosed(gone) => {
                 self.said_gone = true;
                 error!(
@@ -219,7 +284,7 @@ impl LightActor {
                     "the kernel has lost this light's link while the platform still calls it connected: \
                      every command sent to it is going nowhere"
                 );
-                true
+                Then::Park
             }
             End::Failed(e) => {
                 // By its cause: the text around it holds the frame that was
@@ -232,7 +297,7 @@ impl LightActor {
                     }
                     None => debug!(light = %self.label, lasted_secs, error = %error, "session ended; reconnecting"),
                 }
-                false
+                Then::Pause
             }
         }
     }
@@ -276,6 +341,7 @@ impl LightActor {
             let alone = self.shared.scan.connected() == 0;
             self.outage(|o| o.link_ended(now, e.reached && !alone));
         }
+        self.shared.status.no_answer(&self.cfg.mac, now);
         let link_up_secs = e.up_for.map(|t| tracing::field::display(format!("{:.1}", t.as_secs_f32())));
         match self.repeats.due(&e.what, now) {
             Some(unlogged) => {
@@ -337,6 +403,7 @@ impl LightActor {
         let since = clock::now();
         let mut ask_at = since;
         let mut said = Repeats::default();
+        let _shown = Parked::show(&self.shared.status, &self.cfg.mac);
         warn!(
             light = %label, mode = %mode,
             "the platform calls this light connected but there is no link (stale device record); \
@@ -375,10 +442,10 @@ impl LightActor {
                 }
                 if !matches!(outcome, Outcome::AlreadyClear | Outcome::Cleared(_)) {
                     let nap = ask_at.saturating_duration_since(now).clamp(Duration::from_secs(1), STALE_RECHECK);
-                    tokio::time::sleep(nap).await;
+                    self.sleep_or_asked(nap).await;
                 }
             } else {
-                tokio::time::sleep((ask_at - now).min(STALE_RECHECK)).await;
+                self.sleep_or_asked((ask_at - now).min(STALE_RECHECK)).await;
             }
             if !self.still_stale(p, true).await {
                 let parked_secs = clock::now().saturating_duration_since(since).as_secs();
@@ -460,9 +527,11 @@ impl LightActor {
     }
 
     /// Wait until the platform lists the light. A light nobody has found yet is
-    /// scanned for at the usual pace, and after an hour more slowly.
+    /// scanned for at the usual pace, and after an hour more slowly, until
+    /// somebody asks for it.
     async fn find(&mut self, search: &mut SearchGuard) -> Found {
         let since = clock::now();
+        let mut wanted_since = since;
         let mut said = false;
         loop {
             let now = clock::now();
@@ -479,7 +548,8 @@ impl LightActor {
                     return Found { peripheral, name, rssi };
                 }
                 Ok(None) => {
-                    search.set(if missing >= LONG_MISSING { Hurry::No } else { Hurry::Yes });
+                    let long = now.saturating_duration_since(wanted_since) >= LONG_MISSING;
+                    search.set(if long { Hurry::No } else { Hurry::Yes });
                     self.check_outage().await;
                     said |= self.say_missing(missing);
                 }
@@ -494,7 +564,9 @@ impl LightActor {
                     }
                 }
             }
-            tokio::time::sleep(FIND_POLL).await;
+            if self.sleep_or_asked(FIND_POLL).await {
+                wanted_since = clock::now();
+            }
         }
     }
 
@@ -514,6 +586,25 @@ impl LightActor {
             info!(light = %self.label, mac = %mac, "{kind}: waiting for it to advertise (is it on and in range?)");
         }
         true
+    }
+}
+
+/// Shows a light as stuck on the web page for as long as it lives.
+struct Parked {
+    status: Arc<Status>,
+    mac: String,
+}
+
+impl Parked {
+    fn show(status: &Arc<Status>, mac: &str) -> Self {
+        status.parked(mac, true, clock::now());
+        Self { status: status.clone(), mac: mac.to_string() }
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.status.parked(&self.mac, false, clock::now());
     }
 }
 
@@ -587,6 +678,9 @@ impl<'a> Session<'a> {
             refresh_secs, probe = session.probe_kind(), rssi = ?session.rssi, "session active"
         );
         session.query_status(true).await;
+        // Whatever was asked before there was a link is out of date.
+        actor.wishes.clear();
+        actor.shared.status.connected(&actor.cfg.mac, session.rssi, clock::now());
         session
     }
 
@@ -619,7 +713,11 @@ impl<'a> Session<'a> {
                 _ = probe.tick() => self.probe().await?,
                 _ = check.tick() => self.check_link().await?,
                 reply = next_reply(&mut self.notify) => match reply {
-                    Some(data) => log_status(&self.actor.label, &data, &mut self.status),
+                    Some(data) => {
+                        if let Some(reply) = log_status(&self.actor.label, &data, &mut self.status) {
+                            report(&self.actor.shared.status, &self.actor.cfg.mac, &reply);
+                        }
+                    }
                     // Usually the link going, which the next probe finds; if it
                     // is still up, that probe subscribes again.
                     None => {
@@ -627,8 +725,50 @@ impl<'a> Session<'a> {
                         self.notify = None;
                     }
                 },
+                cmd = self.actor.wishes.next() => match cmd {
+                    // Hanging up on BlueZ while it is still taking stock of a new
+                    // link can leave it with a stale record, and that costs every
+                    // light its link. This one has just been connected anyway.
+                    LightCmd::Reconnect if clock::now().saturating_duration_since(self.began) < SETTLED => {
+                        info!(light = %self.actor.label, "not reconnecting: it has only just connected");
+                    }
+                    LightCmd::Reconnect => return Err(End::Asked),
+                    LightCmd::Blink(answer) => {
+                        info!(light = %self.actor.label, "blinking, as asked");
+                        let blinked = self.blink().await;
+                        // It shows the last of the blink now: the next flush
+                        // puts back what it should be showing.
+                        self.last_sent = None;
+                        let failed = blinked.as_ref().err().map(one_line);
+                        let _ = answer.send(blinked);
+                        if let Some(e) = failed {
+                            return Err(anyhow::anyhow!("blinking failed: {e}").into());
+                        }
+                    }
+                },
             }
         }
+    }
+
+    /// Blink, so somebody can see which light this is: white and dark in turn,
+    /// which shows whatever it was doing before (switched off at its own button,
+    /// or on at zero brightness, included). A light the bridge is leaving alone
+    /// is only switched off and on, which keeps the color it was given by hand.
+    async fn blink(&mut self) -> Result<()> {
+        if self.actor.desired.current().seed {
+            return power_blinks(&mut self.pacer, self.p, self.chars, self.driver).await;
+        }
+        let cfg = &self.actor.cfg;
+        let cct = cfg.cct_min + (cfg.cct_max - cfg.cct_min) / 2;
+        let lit = LightState { power: true, mode: Mode::Cct, brightness: 60, cct, ..LightState::default() };
+        let mut power = Some(true);
+        for _ in 0..BLINKS {
+            for brightness in [lit.brightness, 0] {
+                self.send(&LightState { brightness, ..lit }, power.take()).await?;
+                tokio::time::sleep(BLINK_STEP).await;
+            }
+        }
+        Ok(())
     }
 
     async fn write(&mut self, frame: &[u8], gap: Duration) -> Result<()> {
@@ -669,6 +809,7 @@ impl<'a> Session<'a> {
             None => {}
         }
         self.last_sent = Some(desired);
+        self.actor.shared.status.sent(&self.actor.cfg.mac, desired);
         self.resends.sent(&desired, self.refresh, now);
         Ok(())
     }
@@ -931,17 +1072,50 @@ impl StatusCache {
     }
 }
 
-/// Log one status reply: at `info` if it says something new.
-fn log_status(label: &str, data: &[u8], cache: &mut StatusCache) {
+/// How long a blink shows light, and then dark; and how many times.
+const BLINK_STEP: Duration = Duration::from_millis(500);
+const BLINKS: usize = 3;
+
+/// Blink a light by switching it off and on, ending on: it keeps its color.
+pub async fn blink_power(p: &Peripheral, chars: &NeewerChars, driver: &Driver) -> Result<()> {
+    power_blinks(&mut Pacer::default(), p, chars, driver).await
+}
+
+async fn power_blinks(pacer: &mut Pacer, p: &Peripheral, chars: &NeewerChars, driver: &Driver) -> Result<()> {
+    for _ in 0..BLINKS {
+        for on in [false, true] {
+            let frame = driver.power(on);
+            pacer.run(pace::MIN_GAP, ble::write_command_chunked(p, &chars.write, &frame)).await?;
+            tokio::time::sleep(BLINK_STEP).await;
+        }
+    }
+    Ok(())
+}
+
+/// Pass what a light said about itself on to the web page.
+fn report(status: &Status, mac: &str, reply: &Reply) {
+    match *reply {
+        Reply::Battery { percent } => status.battery(mac, percent),
+        Reply::ExternalPower { .. } => status.external_power(mac),
+        Reply::Temperature { celsius } => status.temperature(mac, celsius),
+        Reply::Version { major, minor, patch, .. } => status.firmware(mac, (major, minor, patch)),
+        Reply::Power { .. } | Reply::State { .. } => {}
+    }
+}
+
+/// Log one status reply: at `info` if it says something new. Returns it, if it
+/// was one.
+fn log_status(label: &str, data: &[u8], cache: &mut StatusCache) -> Option<Reply> {
     let Some(reply) = replies::parse(data) else {
         debug!(light = %label, data = %ble::hexstr(data), "notify (undecoded)");
-        return;
+        return None;
     };
     if cache.is_news(&reply) {
         info!(light = %label, status = %reply.summary(), "status");
     } else {
         debug!(light = %label, status = %reply.summary(), "status (unchanged)");
     }
+    Some(reply)
 }
 
 #[cfg(test)]
