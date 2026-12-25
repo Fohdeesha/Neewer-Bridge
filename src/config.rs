@@ -786,6 +786,7 @@ pub fn append_light(path: &Path, light: &LightCfg) -> Result<()> {
             )))
         }
     };
+    let before = text.clone();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -806,6 +807,7 @@ pub fn append_light(path: &Path, light: &LightCfg) -> Result<()> {
         light.cct_max,
         light.cmd_type,
     ));
+    let text = line_endings_like(&before, text);
 
     // Parse + validate the whole file before committing it to disk.
     let cfg: Config = toml::from_str(&text).context("the resulting config would not parse")?;
@@ -891,9 +893,19 @@ pub struct LightEdit {
     pub profile: Option<String>,
 }
 
-/// Read the config file for a change to one of its lights: the parsed document,
-/// comments and all, and where in it the light is.
-fn open_for_edit(path: &Path, mac: &str) -> Result<(toml_edit::DocumentMut, usize)> {
+/// `text` with the line endings `before` has. A config made on Windows has CRLF,
+/// but `toml_edit` writes LF throughout, and so does [`append_light`]. Pure.
+fn line_endings_like(before: &str, text: String) -> String {
+    if before.split_inclusive('\n').next().is_some_and(|line| line.ends_with("\r\n")) {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
+/// Read the config file for a change to one of its lights: its text, the parsed
+/// document, comments and all, and where in it the light is.
+fn open_for_edit(path: &Path, mac: &str) -> Result<(String, toml_edit::DocumentMut, usize)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let doc: toml_edit::DocumentMut =
         text.parse().with_context(|| format!("{} does not parse", path.display()))?;
@@ -905,12 +917,13 @@ fn open_for_edit(path: &Path, mac: &str) -> Result<(toml_edit::DocumentMut, usiz
         .iter()
         .position(|t| t.get("mac").and_then(|m| m.as_str()).is_some_and(|m| mac_eq(m, mac)))
         .with_context(|| format!("{mac} is not in {}", path.display()))?;
-    Ok((doc, at))
+    Ok((text, doc, at))
 }
 
-/// Check an edited document the way a start would, then write it.
-fn commit(path: &Path, doc: &toml_edit::DocumentMut) -> Result<Config> {
-    let text = doc.to_string();
+/// Check an edited document the way a start would, then write it. `before` is
+/// the text it was made from.
+fn commit(path: &Path, before: &str, doc: &toml_edit::DocumentMut) -> Result<Config> {
+    let text = line_endings_like(before, doc.to_string());
     let cfg: Config = toml::from_str(&text).context("the resulting config would not parse")?;
     cfg.validate().context("the resulting config would be invalid")?;
     write_atomic(path, &text)?;
@@ -920,7 +933,7 @@ fn commit(path: &Path, doc: &toml_edit::DocumentMut) -> Result<Config> {
 /// Change a light in the config file. Everything else in the file, and any
 /// comment beside a changed value, stays as it is. Returns the new config.
 pub fn edit_light(path: &Path, mac: &str, edit: &LightEdit) -> Result<Config> {
-    let (mut doc, at) = open_for_edit(path, mac)?;
+    let (before, mut doc, at) = open_for_edit(path, mac)?;
     let light = doc["lights"].as_array_of_tables_mut().and_then(|l| l.get_mut(at)).expect("just found");
     fn set(t: &mut toml_edit::Table, key: &str, new: toml_edit::Value) {
         match t.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
@@ -952,14 +965,14 @@ pub fn edit_light(path: &Path, mac: &str, edit: &LightEdit) -> Result<Config> {
     if let Some(profile) = edit.profile.as_deref() {
         set(light, "profile", profile.into());
     }
-    commit(path, &doc)
+    commit(path, &before, &doc)
 }
 
 /// Take a light out of the config file. Comments directly above its block go
 /// with it; ones set apart by a blank line (a section heading, say) stay.
 /// Returns the new config.
 pub fn remove_light(path: &Path, mac: &str) -> Result<Config> {
-    let (mut doc, at) = open_for_edit(path, mac)?;
+    let (before, mut doc, at) = open_for_edit(path, mac)?;
     let lights = doc["lights"].as_array_of_tables_mut().expect("just found");
     let above = lights
         .get(at)
@@ -986,7 +999,7 @@ pub fn remove_light(path: &Path, mac: &str) -> Result<Config> {
     if doc["lights"].as_array_of_tables().is_some_and(|l| l.is_empty()) {
         doc.remove("lights");
     }
-    commit(path, &doc)
+    commit(path, &before, &doc)
 }
 
 /// The part of the text above a block that is not about that block: everything
@@ -1709,6 +1722,12 @@ port = 6999
         }
     }
 
+    /// Whether a text has Windows line endings, and whether it has others.
+    pub(super) fn line_endings(text: &str) -> (bool, bool) {
+        let windows = text.matches("\r\n").count();
+        (windows > 0, windows < text.matches('\n').count())
+    }
+
     const TWO_LIGHTS: &str = r#"# my config
 [ble]
 flush_hz = 15 # keep
@@ -1826,22 +1845,26 @@ power_on_connect = false
 
     #[test]
     fn lights_can_come_and_go_in_the_shipped_example() {
-        let example = include_str!("../config.example.toml");
-        let f = TempConfig::new("example", example);
+        let unix = include_str!("../config.example.toml").replace("\r\n", "\n");
         let light = |n: u8| LightCfg {
             mac: format!("AA:BB:CC:DD:EE:{n:02X}"),
             address: u16::from(n) * 5 + 1,
             ..Config::load_str(TWO_LIGHTS).lights[0].clone()
         };
-        for n in 0..4 {
-            append_light(&f.0, &light(n)).unwrap();
+        // The one in the zip for Windows has Windows line endings.
+        for (name, example) in [("example-crlf", unix.replace('\n', "\r\n")), ("example", unix)] {
+            let f = TempConfig::new(name, &example);
+            for n in 0..4 {
+                append_light(&f.0, &light(n)).unwrap();
+                assert_eq!(line_endings(&f.text()), line_endings(&example));
+            }
+            for n in [1, 3, 0, 2] {
+                edit_light(&f.0, &light(n).mac, &edit("moved", 1, 200, "rgb")).unwrap();
+                remove_light(&f.0, &light(n).mac).unwrap();
+            }
+            // Not a word of the documentation is lost along the way.
+            assert_eq!(f.text().trim_end(), example.trim_end());
         }
-        for n in [1, 3, 0, 2] {
-            edit_light(&f.0, &light(n).mac, &edit("moved", 1, 200, "rgb")).unwrap();
-            remove_light(&f.0, &light(n).mac).unwrap();
-        }
-        // Not a word of the documentation is lost along the way.
-        assert_eq!(f.text().trim_end(), example.trim_end());
     }
 
     #[cfg(unix)]
@@ -1871,6 +1894,7 @@ power_on_connect = false
 #[cfg(test)]
 mod odd_files {
     //! What an edit from the web page does to files people write by hand.
+    use super::tests::line_endings;
     use super::*;
 
     /// Small, repeatable randomness.
@@ -2032,6 +2056,7 @@ mod odd_files {
             for (c, _) in &w.comments {
                 assert!(text.contains(c.as_str()), "round {round}: an edit lost {c}\n{}\n-- became\n{text}", w.text);
             }
+            assert_eq!(line_endings(&text), line_endings(&w.text), "round {round}: an edit");
             // A removal: that light goes, with what is written in and right above it.
             std::fs::write(&path, &w.text).unwrap();
             let mut want = before.clone();
@@ -2049,6 +2074,8 @@ mod odd_files {
             append_light(&path, &new).unwrap();
             let got = Config::load(&path).unwrap();
             assert_eq!(got.lights.len(), want.lights.len() + 1, "round {round}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(line_endings(&text), line_endings(&w.text), "round {round}: a removal and an addition");
         }
         std::fs::remove_file(&path).unwrap();
     }
