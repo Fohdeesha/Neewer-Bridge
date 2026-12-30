@@ -5,6 +5,12 @@ Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic
 Versioning](https://semver.org/). Each section here is also that release's
 notes on GitHub.
 
+## [1.13.1] - 2026-12-30
+
+### Fixed
+
+- A light could get lost after a failed connect and stay gone until it was switched off and on. The bridge now gets it back by itself.
+
 ## [1.13.0] - 2026-12-30
 
 ### Added

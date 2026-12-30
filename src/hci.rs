@@ -4,8 +4,9 @@
 //! scans that go nowhere. The kernel's own numbers cannot be fooled that way:
 //! packets and commands sent ([`counters`]), the connections it holds
 //! ([`connections`], what `hcitool con` prints), and the advertising reports
-//! the controller hands up ([`count_adverts`]). Reading them asks the
-//! controller nothing, so it works on one that has stopped answering.
+//! and links the controller hands up ([`count_adverts`]). Reading them asks the
+//! controller nothing, so it works on one that has stopped answering. Only
+//! [`link_signal`] and [`hang_up`] do ask it something.
 //!
 //! Linux only. Elsewhere there is nothing to read, and the checks built on this
 //! stay off.
@@ -55,7 +56,8 @@ impl Adverts {
 }
 
 /// Count adapter `index`'s advertising reports into `adverts`, and note in
-/// `heard` every configured light among them. Never returns.
+/// `heard` every configured light among them. The links it reports go into
+/// [`crate::leftover::REPORTED`]. Never returns.
 pub async fn count_adverts(adapter: &str, index: u16, adverts: &Adverts, heard: &Heard) {
     platform::count_adverts(adapter, index, adverts, heard).await
 }
@@ -80,6 +82,21 @@ pub async fn link_signal(index: u16, mac: [u8; 6]) -> std::io::Result<Option<i16
     tokio::task::spawn_blocking(move || platform::link_signal(index, mac)).await.map_err(std::io::Error::other)?
 }
 
+/// Close the connection `handle`, one that the kernel knows nothing about, if the
+/// controller still holds it. `Ok(false)`: it does not.
+///
+/// The kernel would not do it, so two commands go to the controller past it: is
+/// that link still up (it answers with its signal), and then the end of it. Not
+/// while the kernel is connecting or disconnecting somebody, or has that handle in
+/// its list after all: [`std::io::ErrorKind::WouldBlock`]. It waits for the end of
+/// a connect by the last command it sent, and one from outside takes that place
+/// (`sent_cmd` in `net/bluetooth/hci_core.c`): the next light could not connect.
+///
+/// Linux only, and needs CAP_NET_RAW.
+pub async fn hang_up(index: u16, handle: u16) -> std::io::Result<bool> {
+    tokio::task::spawn_blocking(move || platform::hang_up(index, handle)).await.map_err(std::io::Error::other)?
+}
+
 /// Adapter `index`'s own Bluetooth address, most significant byte first.
 pub fn adapter_address(index: u16) -> Option<[u8; 6]> {
     platform::adapter_address(index)
@@ -90,6 +107,11 @@ pub fn adapter_address(index: u16) -> Option<[u8; 6]> {
 const HCI_EVENT_PKT: u8 = 0x04;
 /// The LE Meta event, which carries every LE advertising report.
 const EVT_LE_META: u8 = 0x3E;
+/// Disconnection Complete.
+const EVT_DISCONNECTED: u8 = 0x05;
+/// LE Connection Complete, LE Enhanced Connection Complete and its second version
+/// (Core spec Vol 4 Part E 7.7.65.1, .10 and .41). They begin alike.
+const CONNECTED_SUBEVENTS: [u8; 3] = [0x01, 0x0A, 0x29];
 /// LE Advertising Report, LE Directed Advertising Report, LE Extended
 /// Advertising Report (Core spec Vol 4 Part E 7.7.65.2 / .11 / .13). The
 /// StarTech and the UB500 both use the extended form.
@@ -99,6 +121,31 @@ const ADV_SUBEVENTS: [u8; 3] = [0x02, 0x0B, 0x0D];
 /// Pure: `[type, event, length, subevent, ...]`.
 pub fn is_adv_report(packet: &[u8]) -> bool {
     matches!(packet, [HCI_EVENT_PKT, EVT_LE_META, _, sub, ..] if ADV_SUBEVENTS.contains(sub))
+}
+
+/// What the controller says about a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// It is up. `mac` in config byte order.
+    Made { handle: u16, mac: [u8; 6] },
+    Ended { handle: u16 },
+}
+
+/// What one packet read from a raw HCI socket says about a link, if anything. An
+/// attempt that failed, to connect or to disconnect, is no news. Pure.
+pub fn link_event(packet: &[u8]) -> Option<LinkEvent> {
+    match packet {
+        // Subevent, status, handle, role, address type, address.
+        [HCI_EVENT_PKT, EVT_LE_META, _, sub, 0, lo, hi, _, _, addr @ ..] if CONNECTED_SUBEVENTS.contains(sub) => {
+            let mut mac: [u8; 6] = addr.get(..6)?.try_into().ok()?;
+            mac.reverse();
+            Some(LinkEvent::Made { handle: u16::from_le_bytes([*lo, *hi]), mac })
+        }
+        [HCI_EVENT_PKT, EVT_DISCONNECTED, _, 0, lo, hi, ..] => {
+            Some(LinkEvent::Ended { handle: u16::from_le_bytes([*lo, *hi]) })
+        }
+        _ => None,
+    }
 }
 
 /// The advertisers in one packet read from a raw HCI socket: address, in the
@@ -309,13 +356,13 @@ mod platform {
         Ok(read)
     }
 
-    /// Commands [`link_signal`] has had the kernel send. [`counters`] leaves
-    /// them out: the check for a stuck discovery takes any command as a sign that
-    /// scans reach the controller, and reading a signal strength is no such sign.
+    /// Commands that only [`as_own`] had sent. [`counters`] leaves them out: the
+    /// check for a stuck discovery takes any command as a sign that scans reach
+    /// the controller, and reading a signal strength is no such sign.
     struct Own {
         sent: u32,
-        /// A reading is under way. It can take seconds if the controller does not
-        /// answer, and nobody waits for it: until it is known what it sent, the
+        /// One is under way. It can take seconds if the controller does not
+        /// answer, and nobody waits for it: until it is known what was sent, the
         /// count stands still.
         asking: bool,
         /// What [`counters`] last made of the count.
@@ -325,6 +372,24 @@ mod platform {
     fn own_commands() -> std::sync::MutexGuard<'static, Own> {
         static OWN: std::sync::Mutex<Own> = std::sync::Mutex::new(Own { sent: 0, asking: false, shown: None });
         OWN.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Do `work`, which has the controller asked something, and keep that out of
+    /// [`counters`].
+    fn as_own<T>(index: u16, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        /// One at a time, or they would count each other's commands.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let before = read_counters(index)?;
+        own_commands().asking = true;
+        let done = work();
+        let after = read_counters(index);
+        let mut own = own_commands();
+        if let (Some(before), Ok(Some(after))) = (before, after) {
+            own.sent = own.sent.wrapping_add(after.cmd_tx.wrapping_sub(before.cmd_tx));
+        }
+        own.asking = false;
+        done
     }
 
     fn read_counters(index: u16) -> io::Result<Option<Counters>> {
@@ -433,7 +498,7 @@ mod platform {
     const MGMT_COMMAND_STATUS: u16 = 0x0002;
     /// How long the controller may take. It normally answers in 25 ms; the
     /// kernel gives up on a command after 2 s.
-    const SIGNAL_TIMEOUT: Duration = Duration::from_millis(2500);
+    const ANSWER_TIMEOUT: Duration = Duration::from_millis(2500);
 
     /// The request for `mac` (config byte order). `random` is the address type
     /// (LE Random, else LE Public).
@@ -476,35 +541,106 @@ mod platform {
 
     /// See [`super::link_signal`]. Blocks for as long as the controller takes.
     pub fn link_signal(index: u16, mac: [u8; 6]) -> io::Result<Option<i16>> {
-        /// One reading at a time, or they would count each other's commands.
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
-        let before = read_counters(index)?;
-        own_commands().asking = true;
-        // Every Neewer light seen so far has a random static address, which has
-        // its top two bits set; the other kind is only the second guess.
-        let random = mac[0] & 0xC0 == 0xC0;
-        let mut read = ask_signal(index, mac, random);
-        if matches!(read, Ok(None)) {
-            read = ask_signal(index, mac, !random);
-        }
-        let after = read_counters(index);
-        let mut own = own_commands();
-        if let (Some(before), Ok(Some(after))) = (before, after) {
-            own.sent = own.sent.wrapping_add(after.cmd_tx.wrapping_sub(before.cmd_tx));
-        }
-        own.asking = false;
-        read
+        as_own(index, || {
+            // Every Neewer light seen so far has a random static address, which
+            // has its top two bits set; the other kind is only the second guess.
+            let random = mac[0] & 0xC0 == 0xC0;
+            match ask_signal(index, mac, random) {
+                Ok(None) => ask_signal(index, mac, !random),
+                read => read,
+            }
+        })
     }
 
     fn ask_signal(index: u16, mac: [u8; 6], random: bool) -> io::Result<Option<i16>> {
         let sock = hci_socket(0)?;
         // The management channel belongs to no adapter; the request names one.
-        let addr = SockAddrHci {
-            family: libc::AF_BLUETOOTH as libc::sa_family_t,
-            dev: HCI_DEV_NONE,
-            channel: HCI_CHANNEL_CONTROL,
+        bind(&sock, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        let answer = |p: &[u8]| match signal_answer(p) {
+            SignalAnswer::Unrelated => None,
+            answer => Some(answer),
         };
+        match ask(&sock, &signal_request(index, mac, random), answer)? {
+            // 127: the controller has no reading.
+            SignalAnswer::Signal(127) => Ok(None),
+            SignalAnswer::Signal(dbm) => Ok(Some(i16::from(dbm))),
+            // "Not Connected".
+            SignalAnswer::Refused(0x02) => Ok(None),
+            // "Permission Denied".
+            SignalAnswer::Refused(0x14) => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            SignalAnswer::Refused(status) => {
+                Err(io::Error::other(format!("the kernel refused it (status 0x{status:02x})")))
+            }
+            SignalAnswer::Unrelated => unreachable!("filtered out above"),
+        }
+    }
+
+    /// HCI packet type of a command.
+    const HCI_COMMAND_PKT: u8 = 0x01;
+    const EVT_COMMAND_COMPLETE: u8 = 0x0E;
+    const EVT_COMMAND_STATUS: u8 = 0x0F;
+    /// Read RSSI and Disconnect (Core spec Vol 4 Part E 7.5.4, 7.1.6). Both begin
+    /// with a connection's handle.
+    pub(super) const READ_RSSI: u16 = 0x1405;
+    pub(super) const DISCONNECT: u16 = 0x0406;
+    /// "Remote User Terminated Connection", which is what the kernel gives too.
+    const REASON: u8 = 0x13;
+    /// "Unknown Connection Identifier".
+    const NO_SUCH_LINK: u8 = 0x02;
+
+    pub(super) fn command(opcode: u16, parameters: &[u8]) -> Vec<u8> {
+        let mut c = vec![HCI_COMMAND_PKT];
+        c.extend(opcode.to_le_bytes());
+        c.push(parameters.len() as u8);
+        c.extend(parameters);
+        c
+    }
+
+    /// The status in the controller's answer to command `opcode`. `None`: somebody
+    /// else's news.
+    pub(super) fn command_status(packet: &[u8], opcode: u16) -> Option<u8> {
+        let (status, answers) = match packet {
+            [super::HCI_EVENT_PKT, EVT_COMMAND_COMPLETE, _, _, lo, hi, status, ..] => (*status, [*lo, *hi]),
+            [super::HCI_EVENT_PKT, EVT_COMMAND_STATUS, _, status, _, lo, hi, ..] => (*status, [*lo, *hi]),
+            _ => return None,
+        };
+        (u16::from_le_bytes(answers) == opcode).then_some(status)
+    }
+
+    /// Have the controller carry out a command, and return the status it answers
+    /// with.
+    fn command_controller(index: u16, opcode: u16, parameters: &[u8]) -> io::Result<u8> {
+        let sock = hci_socket(0)?;
+        bind(&sock, index, HCI_CHANNEL_RAW)?;
+        let events = 1 << EVT_COMMAND_COMPLETE | 1 << EVT_COMMAND_STATUS;
+        set_filter(&sock, &HciFilter { type_mask: 1 << super::HCI_EVENT_PKT, event_mask: [events, 0], opcode: opcode.to_le() })?;
+        ask(&sock, &command(opcode, parameters), |p| command_status(p, opcode))
+    }
+
+    /// See [`super::hang_up`]. Blocks for as long as the controller takes.
+    pub fn hang_up(index: u16, handle: u16) -> io::Result<bool> {
+        if index == HCI_DEV_NONE {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let parameters = [handle.to_le_bytes()[0], handle.to_le_bytes()[1], REASON];
+        as_own(index, || {
+            for (opcode, parameters) in [(READ_RSSI, &parameters[..2]), (DISCONNECT, &parameters[..])] {
+                let known = connections(index)?.unwrap_or_default();
+                if !crate::links::settled(&known) || known.iter().any(|c| c.handle == handle) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "the kernel is busy with a connection"));
+                }
+                match command_controller(index, opcode, parameters)? {
+                    0 => {}
+                    NO_SUCH_LINK => return Ok(false),
+                    status => return Err(io::Error::other(format!("the controller refused it (status 0x{status:02x})"))),
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn bind(sock: &OwnedFd, dev: u16, channel: u16) -> io::Result<()> {
+        let addr = SockAddrHci { family: libc::AF_BLUETOOTH as libc::sa_family_t, dev, channel };
         // SAFETY: `addr` is a live `struct sockaddr_hci` and the length is its size.
         let rc = unsafe {
             libc::bind(
@@ -516,13 +652,35 @@ mod platform {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        let req = signal_request(index, mac, random);
-        // SAFETY: `req` is a live buffer of the length given.
-        let sent = unsafe { libc::write(sock.as_raw_fd(), req.as_ptr().cast(), req.len()) };
+        Ok(())
+    }
+
+    fn set_filter(sock: &OwnedFd, want: &HciFilter) -> io::Result<()> {
+        // SAFETY: `want` is a live `struct hci_ufilter` and the length is its size.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                SOL_HCI,
+                HCI_FILTER,
+                want as *const HciFilter as *const libc::c_void,
+                size_of::<HciFilter>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Send `request` on `sock`, and read until `answer` makes something of a
+    /// packet or [`ANSWER_TIMEOUT`] is over.
+    fn ask<T>(sock: &OwnedFd, request: &[u8], answer: impl Fn(&[u8]) -> Option<T>) -> io::Result<T> {
+        // SAFETY: `request` is a live buffer of the length given.
+        let sent = unsafe { libc::write(sock.as_raw_fd(), request.as_ptr().cast(), request.len()) };
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
-        let until = std::time::Instant::now() + SIGNAL_TIMEOUT;
+        let until = std::time::Instant::now() + ANSWER_TIMEOUT;
         let mut buf = [0u8; 512];
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -547,27 +705,18 @@ mod platform {
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
-            match signal_answer(&buf[..n as usize]) {
-                SignalAnswer::Unrelated => {}
-                // 127: the controller has no reading.
-                SignalAnswer::Signal(127) => return Ok(None),
-                SignalAnswer::Signal(dbm) => return Ok(Some(i16::from(dbm))),
-                // "Not Connected".
-                SignalAnswer::Refused(0x02) => return Ok(None),
-                // "Permission Denied".
-                SignalAnswer::Refused(0x14) => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                SignalAnswer::Refused(status) => {
-                    return Err(io::Error::other(format!("the kernel refused it (status 0x{status:02x})")))
-                }
+            if let Some(answer) = answer(&buf[..n as usize]) {
+                return Ok(answer);
             }
         }
     }
 
-    /// Events only, and of those only LE Meta.
-    pub(super) fn le_meta_filter() -> HciFilter {
-        let ev = super::EVT_LE_META as u32;
+    /// Events only, and of those LE Meta (adverts, new links) and the end of a link.
+    pub(super) fn wanted_events() -> HciFilter {
         let mut event_mask = [0u32; 2];
-        event_mask[(ev >> 5) as usize] = 1 << (ev & 31);
+        for ev in [super::EVT_LE_META, super::EVT_DISCONNECTED] {
+            event_mask[usize::from(ev >> 5)] |= 1 << (ev & 31);
+        }
         HciFilter { type_mask: 1 << super::HCI_EVENT_PKT, event_mask, opcode: 0 }
     }
 
@@ -576,7 +725,7 @@ mod platform {
     /// and LE Meta is not in that set: such a socket would read nothing, and a
     /// working controller would look deaf.
     pub(super) fn passes_le_meta(f: &HciFilter) -> bool {
-        let want = le_meta_filter();
+        let want = wanted_events();
         f.type_mask & want.type_mask != 0 && f.event_mask[1] & want.event_mask[1] != 0
     }
 
@@ -588,36 +737,8 @@ mod platform {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         let sock = hci_socket(libc::SOCK_NONBLOCK)?;
-        let addr = SockAddrHci {
-            family: libc::AF_BLUETOOTH as libc::sa_family_t,
-            dev: index,
-            channel: HCI_CHANNEL_RAW,
-        };
-        // SAFETY: `addr` is a live `struct sockaddr_hci` and the length is its size.
-        let rc = unsafe {
-            libc::bind(
-                sock.as_raw_fd(),
-                &addr as *const SockAddrHci as *const libc::sockaddr,
-                size_of::<SockAddrHci>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let want = le_meta_filter();
-        // SAFETY: `want` is a live `struct hci_ufilter` and the length is its size.
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                SOL_HCI,
-                HCI_FILTER,
-                &want as *const HciFilter as *const libc::c_void,
-                size_of::<HciFilter>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        bind(&sock, index, HCI_CHANNEL_RAW)?;
+        set_filter(&sock, &wanted_events())?;
         let mut got = HciFilter::default();
         let mut len = size_of::<HciFilter>() as libc::socklen_t;
         // SAFETY: `got` is a live, exclusively borrowed `struct hci_ufilter` and
@@ -660,7 +781,7 @@ mod platform {
                     }
                     adverts.listening.store(true, Ordering::Relaxed);
                     heard.set_listening(true);
-                    let e = read_reports(&fd, adverts, heard).await;
+                    let e = read_reports(&fd, index, adverts, heard).await;
                     adverts.listening.store(false, Ordering::Relaxed);
                     heard.set_listening(false);
                     debug!(adapter = %adapter, error = %e, "the advertising report socket closed; reopening");
@@ -686,7 +807,7 @@ mod platform {
     }
 
     /// Count reports until the socket fails; returns why it did.
-    async fn read_reports(fd: &AsyncFd<OwnedFd>, adverts: &Adverts, heard: &Heard) -> io::Error {
+    async fn read_reports(fd: &AsyncFd<OwnedFd>, index: u16, adverts: &Adverts, heard: &Heard) -> io::Error {
         // An HCI event is at most 2 + 255 bytes after its type byte.
         let mut buf = [0u8; 260];
         loop {
@@ -709,6 +830,8 @@ mod platform {
                     if super::is_adv_report(&buf[..n]) {
                         adverts.count.fetch_add(1, Ordering::Relaxed);
                         heard.note(&buf[..n], crate::clock::now());
+                    } else {
+                        crate::leftover::REPORTED.note(index, &buf[..n], crate::clock::now());
                     }
                 }
                 Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -744,6 +867,10 @@ mod platform {
     }
 
     pub fn link_signal(_index: u16, _mac: [u8; 6]) -> io::Result<Option<i16>> {
+        unsupported()
+    }
+
+    pub fn hang_up(_index: u16, _handle: u16) -> io::Result<bool> {
         unsupported()
     }
 
@@ -1004,6 +1131,48 @@ mod tests {
         assert!(platform::link_signal(0xFFF0, mac).is_err());
     }
 
+    #[test]
+    fn links_come_and_go_as_the_controller_says() {
+        const MAC: [u8; 6] = [0xC0, 0xFF, 0xEE, 0x11, 0x22, 0x33];
+        // LE Enhanced Connection Complete as the RTL8761B sends it.
+        let mut p = vec![0x04, 0x3E, 0x1F, 0x0A, 0x00, 0x13, 0x00, 0x00, 0x01, 0x33, 0x22, 0x11, 0xEE, 0xFF, 0xC0];
+        p.resize(34, 0);
+        let made = Some(LinkEvent::Made { handle: 19, mac: MAC });
+        assert_eq!(link_event(&p), made);
+        for (sub, want) in [(0x01, made), (0x29, made), (0x03, None), (0x0D, None)] {
+            p[3] = sub;
+            assert_eq!(link_event(&p), want, "subevent {sub:#x}");
+        }
+        // "Connection Failed to be Established", and one cut short.
+        p[3] = 0x0A;
+        assert_eq!(link_event(&p[..14]), None);
+        p[4] = 0x3E;
+        assert_eq!(link_event(&p), None);
+
+        assert_eq!(link_event(&[0x04, 0x05, 4, 0, 0x13, 0, 0x08]), Some(LinkEvent::Ended { handle: 19 }));
+        assert_eq!(link_event(&[0x04, 0x05, 4, 0x0C, 0x13, 0, 0x08]), None, "it did not come to that");
+        for other in [&[][..], &[0x04], &[0x04, 0x05, 4, 0], &[0x02, 0x05, 4, 0, 0x13, 0, 8]] {
+            assert_eq!(link_event(other), None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_controller_is_asked_in_its_own_words() {
+        use platform::{command, command_status, DISCONNECT, READ_RSSI};
+        assert_eq!(command(READ_RSSI, &[19, 0]), [0x01, 0x05, 0x14, 0x02, 19, 0]);
+        assert_eq!(command(DISCONNECT, &[19, 0, 0x13]), [0x01, 0x06, 0x04, 0x03, 19, 0, 0x13]);
+        // As they came from the StarTech dongle on 2026-12-30.
+        assert_eq!(command_status(&[0x04, 0x0E, 7, 2, 0x05, 0x14, 0x00, 0x13, 0x00, 0xAA], READ_RSSI), Some(0));
+        assert_eq!(command_status(&[0x04, 0x0E, 7, 2, 0x05, 0x14, 0x02, 0x14, 0x00, 0x00], READ_RSSI), Some(2));
+        assert_eq!(command_status(&[0x04, 0x0F, 4, 0x00, 2, 0x06, 0x04], DISCONNECT), Some(0));
+        assert_eq!(command_status(&[0x04, 0x0F, 4, 0x00, 2, 0x06, 0x04], READ_RSSI), None);
+        assert_eq!(command_status(&[0x04, 0x0E, 3, 2, 0x05], READ_RSSI), None);
+        // No adapter there, and the number that means all of them.
+        assert!(platform::hang_up(0xFFFE, 19).is_err());
+        assert_eq!(platform::hang_up(0xFFFF, 19).unwrap_err().raw_os_error(), Some(libc::ENODEV));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn hci_socket_structs_have_the_kernels_layout() {
@@ -1018,12 +1187,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_filter_asks_for_le_meta_events_and_notices_when_they_are_masked_out() {
-        let f = platform::le_meta_filter();
+        let f = platform::wanted_events();
         assert_eq!(f.type_mask, 1 << 4, "events only");
-        assert_eq!(f.event_mask, [0, 1 << 30], "0x3E is bit 30 of the second word");
+        assert_eq!(f.event_mask, [1 << 5, 1 << 30], "0x05, and 0x3E as bit 30 of the second word");
         assert!(platform::passes_le_meta(&f));
         // What a socket without CAP_NET_RAW gets back: LE Meta masked away.
-        let masked = platform::HciFilter { event_mask: [0, 0], ..platform::le_meta_filter() };
+        let masked = platform::HciFilter { event_mask: [0, 0], ..platform::wanted_events() };
         assert!(!platform::passes_le_meta(&masked));
     }
 

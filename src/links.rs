@@ -33,7 +33,8 @@ pub const HALF_CLOSED_AFTER: Duration = Duration::from_secs(30);
 
 /// `BT_CONNECTED` and `BT_CONFIG`: the kernel's states for a link that carries
 /// data (`include/net/bluetooth/bluetooth.h`).
-const UP_STATES: [u16; 2] = [1, 7];
+const UP_STATES: [u16; 2] = [BT_CONNECTED, 7];
+const BT_CONNECTED: u16 = 1;
 /// `BT_DISCONN`: being closed.
 pub const BT_DISCONN: u16 = 8;
 
@@ -70,6 +71,12 @@ pub fn any_up(conns: &[KernelConn]) -> bool {
     conns.iter().any(|c| UP_STATES.contains(&c.state))
 }
 
+/// Whether every connection is up: the kernel is not making one, setting it up
+/// or closing it. Pure.
+pub fn settled(conns: &[KernelConn]) -> bool {
+    conns.iter().all(|c| c.state == BT_CONNECTED)
+}
+
 /// One reading of a light's link: what the kernel said, and when.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkReading {
@@ -89,6 +96,11 @@ pub struct KernelLinks {
 impl KernelLinks {
     pub fn new(lights: Vec<[u8; 6]>) -> Self {
         Self { lights, ..Self::default() }
+    }
+
+    /// The configured lights.
+    pub fn lights(&self) -> &[[u8; 6]] {
+        &self.lights
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<(Instant, Vec<KernelConn>)>> {
@@ -265,6 +277,15 @@ pub fn record_stale(platform_connected: bool, kernel: Option<LinkView>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kernel_is_settled_when_every_connection_is_up() {
+        let conn = |state| KernelConn { addr: [1; 6], handle: 16, state };
+        assert!(settled(&[]) && settled(&[conn(1), conn(1)]));
+        for state in [5, 6, 7, BT_DISCONN, 9] {
+            assert!(!settled(&[conn(1), conn(state)]), "{state}");
+        }
+    }
 
     const TL97C: [u8; 6] = [0xF2, 0x43, 0xCF, 0xE2, 0x23, 0xD2];
     const TL120C: [u8; 6] = [0xD6, 0x50, 0xF2, 0xF6, 0xBB, 0x1B];

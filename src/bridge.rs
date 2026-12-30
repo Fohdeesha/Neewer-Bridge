@@ -38,7 +38,7 @@ use crate::profile::{extract_slice, map_dmx, CctRange, Profile};
 use crate::recovery::{Problem, Recovery, RecoveryMode, Request, SharedHistory, StepOutcome};
 use crate::scan::{self, ScanCoordinator};
 use crate::status::{Phase, Status, Tone};
-use crate::{ble, clock, controller, hci, sdnotify, shutdown, web};
+use crate::{ble, clock, controller, hci, leftover, sdnotify, shutdown, web};
 
 /// How often the service status line (`systemctl status`) is refreshed.
 const STATUS_EVERY: Duration = Duration::from_secs(5);
@@ -816,7 +816,7 @@ async fn start(
         // must not touch an adapter other things may be using.
         warn!("no [[lights]] configured — the bridge will receive ArtNet but drive nothing");
     } else if cfg!(target_os = "linux") {
-        watch_controller(&mut background, &adapter_id, &macs, &scan, &recovery, &links, &heard, &health);
+        watch_controller(&mut background, &adapter_id, &macs, &scan, &recovery, &links, &heard, &health, status);
     }
     let keep = housekeeping(status.clone(), health.clone(), hci::hci_index(&adapter_id));
     forever(&mut background, "web page housekeeping", keep);
@@ -944,6 +944,7 @@ fn watch_controller(
     links: &Arc<KernelLinks>,
     heard: &Arc<hci::Heard>,
     health: &Arc<controller::Health>,
+    status: &Arc<Status>,
 ) {
     let Some(index) = hci::hci_index(adapter_id) else {
         warn!(
@@ -965,6 +966,11 @@ fn watch_controller(
         links: links.clone(),
         lights: macs.to_vec(),
     });
+    // With "off" the adapter is left alone altogether.
+    if recovery.mode() != RecoveryMode::Off {
+        let (id, links, status) = (adapter_id.to_string(), links.clone(), status.clone());
+        forever(background, "leftover link check", async move { leftover::watch(&id, index, &links, &status).await });
+    }
     let (id, recovery, health) = (adapter_id.to_string(), recovery.clone(), health.clone());
     forever(background, "Bluetooth controller check", async move {
         controller::watch(&id, source, recovery, health).await
