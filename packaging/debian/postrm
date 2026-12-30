@@ -6,15 +6,19 @@
 # directory (made by the unit's LogsDirectory=). Anything else an admin put in
 # /etc/neewer-bridge stays, and so does the directory then.
 #
-# Both take out the ControllerMode line postinst added to bluetoothd's config.
-# An admin who took it out or changed it keeps that through a `remove` and a
-# later install, like the rest of the config; `purge` forgets it.
+# Both take out the ControllerMode line postinst added to bluetoothd's config,
+# and its settings file for Realtek adapters. An admin who took one out or changed
+# it keeps that through a `remove` and a later install, like the rest of the
+# config; `purge` forgets it.
 set -e
 
 BT_CONF=/etc/bluetooth/main.conf
 # These two must match postinst exactly.
 BT_MARK="# Added by neewer-bridge: classic Bluetooth off (Neewer lights are LE only). Removing the package takes this out."
 BT_DONE=/var/lib/neewer-bridge/controller-mode-done
+RTL_CONF=/lib/firmware/updates/rtl_bt/rtl8761bu_config.bin
+rtl_conf() { printf '\125\253\043\207\004\000\051\001\001\002'; }
+RTL_DONE=/var/lib/neewer-bridge/rtl8761b-done
 
 # Take out the marker and the ControllerMode = le right after it, nothing
 # else. Returns 1 if that line was not there any more (the marker goes all the
@@ -49,6 +53,11 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         if [ -d /run/systemd/system ] && systemctl is-active --quiet bluetooth.service; then
             deb-systemd-invoke restart bluetooth.service >/dev/null || true
         fi
+    fi
+    if [ -f "$RTL_CONF" ] && [ ! -L "$RTL_CONF" ] && rtl_conf | cmp -s - "$RTL_CONF"; then
+        rm -f "$RTL_CONF" "$RTL_DONE"
+        # Made by postinst, unless they hold something else.
+        rmdir /lib/firmware/updates/rtl_bt /lib/firmware/updates 2>/dev/null || true
     fi
 fi
 

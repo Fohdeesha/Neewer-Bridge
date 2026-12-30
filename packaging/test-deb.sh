@@ -6,7 +6,8 @@
 # Installs the package and checks the whole life cycle against the real
 # systemd and dpkg: the config created from the example, ControllerMode = le
 # added to bluetoothd's config (and taken out again, and an admin's own
-# setting, or their deletion of it, left alone), the service enabled and
+# setting, or their deletion of it, left alone), the settings file for Realtek
+# adapters (the same rules), the service enabled and
 # started, the web page and its changes to the config, the journal format, a
 # clean stop on SIGTERM, a configuration error that fails once instead of
 # restarting for ever, a crash that is restarted, an upgrade (to the second
@@ -27,6 +28,9 @@ EXAMPLE=/etc/neewer-bridge/config.example.toml
 BT_CONF=/etc/bluetooth/main.conf
 # The line postinst adds above ControllerMode = le (it and postrm match it).
 BT_MARK="# Added by neewer-bridge: classic Bluetooth off (Neewer lights are LE only). Removing the package takes this out."
+# The settings file for Realtek adapters, and what is in it.
+RTL_CONF=/lib/firmware/updates/rtl_bt/rtl8761bu_config.bin
+RTL_SUM=$(printf '\125\253\043\207\004\000\051\001\001\002' | md5sum)
 export DEBIAN_FRONTEND=noninteractive
 
 fail() {
@@ -63,6 +67,9 @@ bt_le_only() {
 # The checksum of bluetoothd's config without this package's two lines.
 bt_sum_without_ours() { grep -vxF "$BT_MARK" "$BT_CONF" | grep -vx "ControllerMode = le" | md5sum; }
 bt_is_stock() { [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ]; }
+rtl_is_ours() { [ "$(stat -c %a "$RTL_CONF" 2>/dev/null)" = 644 ] && [ "$(md5sum < "$RTL_CONF")" = "$RTL_SUM" ]; }
+# Nothing left of it, nor of the directories made for it.
+rtl_is_gone() { [ ! -e "$RTL_CONF" ] && { [ -n "$RTL_DIR_WAS" ] || [ ! -e /lib/firmware/updates ]; }; }
 # What an admin does who wants classic Bluetooth back.
 bt_delete_ours() {
     sed -i "/^$BT_MARK\$/,+1d" "$BT_CONF"
@@ -73,9 +80,10 @@ start_over() {
     apt-get purge -y -q "$UNIT" >/dev/null || fail "purge"
     [ -e /var/lib/neewer-bridge ] && fail "/var/lib/neewer-bridge left after a purge"
     bt_is_stock || fail "a purge did not put $BT_CONF back as it was"
+    rtl_is_gone || fail "a purge left $RTL_CONF"
 }
 # Install the package as if it were the older version $1. None of those kept
-# a record of having set ControllerMode.
+# a record of having set ControllerMode, or had the file for Realtek adapters.
 install_as() {
     TREE=$(mktemp -d)
     chmod 755 "$TREE" # apt reads the package as its own user
@@ -83,7 +91,7 @@ install_as() {
     sed -i "s/^Version: .*/Version: $1/" "$TREE/neewer-bridge/DEBIAN/control"
     dpkg-deb -Znone -b "$TREE/neewer-bridge" "$TREE" >/dev/null || fail "repacking $DEB as $1"
     apt_install "$TREE/neewer-bridge_$1_"*.deb || fail "installing $DEB as $1"
-    rm -rf "$TREE" /var/lib/neewer-bridge
+    rm -rf "$TREE" /var/lib/neewer-bridge "$RTL_CONF"
 }
 
 [ "$(id -u)" = 0 ] || fail "run as root"
@@ -95,6 +103,8 @@ fi
 DEB=$(readlink -f "$DEB")
 UPGRADE=$(readlink -f "$UPGRADE")
 T0=$(date +%s)
+[ -e "$RTL_CONF" ] && fail "$RTL_CONF is already there"
+RTL_DIR_WAS=$(ls -d /lib/firmware/updates 2>/dev/null || true)
 
 # --- install ------------------------------------------------------------------
 apt_install "$DEB" || fail "installing $DEB"
@@ -127,6 +137,9 @@ BT_STOCK=$(bt_sum_without_ours)
 [ "$(stat -c %a "$BT_CONF")" = 644 ] || fail "$BT_CONF mode is $(stat -c %a "$BT_CONF")"
 [ -e "$BT_CONF.neewer-bridge-tmp" ] && fail "a temporary file was left beside $BT_CONF"
 ok "ControllerMode = le set in $BT_CONF, in [General], marked"
+rtl_is_ours || fail "$RTL_CONF is not there as it should be"
+[ "$(ls /lib/firmware/updates/rtl_bt)" = rtl8761bu_config.bin ] || fail "something else was left beside $RTL_CONF"
+ok "the settings file for Realtek adapters is in place"
 
 systemctl is-enabled --quiet "$UNIT" || fail "unit not enabled"
 wait_state 30 active || fail "service did not become active"
@@ -228,6 +241,7 @@ apt_install --reinstall "$UPGRADE" || fail "upgrading to $UPGRADE"
 wait_state 30 active || fail "not active after the upgrade"
 [ "$(prop MainPID)" != "$PID" ] || fail "not restarted onto the new binary"
 bt_le_only || fail "the upgrade added ControllerMode = le a second time, or lost it"
+rtl_is_ours || fail "the upgrade changed $RTL_CONF"
 ok "upgraded to $(dpkg-query -W -f '${Version}' "$UNIT"): config kept, service restarted"
 
 systemctl disable --now "$UNIT" 2>/dev/null
@@ -247,6 +261,7 @@ systemctl is-active --quiet "$UNIT" && fail "still running after remove"
 grep -qxF "$BT_MARK" "$BT_CONF" && fail "remove left the ControllerMode marker in $BT_CONF"
 grep -q '^[[:space:]]*ControllerMode[[:space:]]*=' "$BT_CONF" && fail "remove left an active ControllerMode in $BT_CONF"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "remove did not put $BT_CONF back as it was"
+rtl_is_gone || fail "remove left $RTL_CONF"
 ok "removed: stopped, binary gone, config kept, $BT_CONF back as it was"
 
 # Installing again over a removed (not purged) package: the unit was masked by
@@ -257,6 +272,7 @@ apt_install "$UPGRADE" || fail "reinstalling after remove"
 systemctl is-enabled --quiet "$UNIT" || fail "not enabled after reinstalling"
 wait_state 30 active || fail "not active after reinstalling"
 bt_le_only || fail "reinstalling did not set ControllerMode = le again"
+rtl_is_ours || fail "reinstalling did not bring $RTL_CONF back"
 ok "reinstalled after remove: enabled, active, config kept, ControllerMode = le again"
 
 apt-get purge -y -q "$UNIT" >/dev/null || fail "purge"
@@ -266,10 +282,13 @@ apt-get purge -y -q "$UNIT" >/dev/null || fail "purge"
 [ -n "$(find /etc/systemd/system -name "$UNIT.service*" 2>/dev/null)" ] && fail "unit links left after purge"
 dpkg-query -W -f '${Status}' "$UNIT" 2>/dev/null | grep -q installed && fail "still known to dpkg"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "purge did not put $BT_CONF back as it was"
+rtl_is_gone || fail "purge left $RTL_CONF"
 ok "purged: nothing left, $BT_CONF back as it was"
 
 # An admin's own ControllerMode is theirs: the install leaves it, and so does
-# the purge.
+# the purge. The same for their own file for a Realtek adapter.
+mkdir -p /lib/firmware/updates/rtl_bt
+printf 'theirs' > "$RTL_CONF"
 sed -i '0,/^\[General\]$/s//&\nControllerMode = dual/' "$BT_CONF"
 grep -qx "ControllerMode = dual" "$BT_CONF" || fail "test setup: could not set ControllerMode = dual"
 ADMIN=$(md5sum < "$BT_CONF")
@@ -277,22 +296,30 @@ apt_install "$DEB" || fail "installing over an admin's ControllerMode"
 [ "$(md5sum < "$BT_CONF")" = "$ADMIN" ] || fail "the install changed an admin's ControllerMode"
 apt-get purge -y -q "$UNIT" >/dev/null || fail "purge after the admin's ControllerMode"
 [ "$(md5sum < "$BT_CONF")" = "$ADMIN" ] || fail "the purge changed an admin's ControllerMode"
+[ "$(cat "$RTL_CONF")" = theirs ] || fail "an admin's own $RTL_CONF was changed"
+rm -f "$RTL_CONF"
+rmdir /lib/firmware/updates/rtl_bt
+[ -n "$RTL_DIR_WAS" ] || rmdir /lib/firmware/updates
 sed -i '/^ControllerMode = dual$/d' "$BT_CONF"
 [ "$(md5sum < "$BT_CONF")" = "$BT_STOCK" ] || fail "test teardown: $BT_CONF not back to stock"
-ok "an admin's own ControllerMode is left alone by install and purge"
+ok "an admin's own ControllerMode and adapter settings are left alone by install and purge"
 
 # An admin who deletes the package's two lines has opted out: no upgrade puts
 # them back, and neither does removing the package and installing it again. A
 # purge forgets it.
 apt_install "$DEB" || fail "installing before the opt-out"
 bt_delete_ours
+rm "$RTL_CONF"
 for n in first second; do
     apt_install --reinstall "$UPGRADE" || fail "the $n upgrade after the opt-out"
     bt_is_stock || fail "the $n upgrade put back the ControllerMode = le an admin had deleted"
+    [ ! -e "$RTL_CONF" ] || fail "the $n upgrade put back the $RTL_CONF an admin had deleted"
 done
 apt-get remove -y -q "$UNIT" >/dev/null || fail "remove after the opt-out"
 apt_install "$UPGRADE" || fail "reinstalling after the opt-out"
 bt_is_stock || fail "a reinstall put back the ControllerMode = le an admin had deleted"
+[ ! -e "$RTL_CONF" ] || fail "a reinstall put back the $RTL_CONF an admin had deleted"
+rmdir /lib/firmware/updates/rtl_bt /lib/firmware/updates 2>/dev/null || true
 start_over
 # (Purged by a version up to 1.11.2, the record stays behind. A first install
 # starts afresh all the same.)
@@ -300,8 +327,9 @@ mkdir /var/lib/neewer-bridge
 touch /var/lib/neewer-bridge/controller-mode-done
 apt_install "$DEB" || fail "installing after the opt-out was purged"
 bt_le_only || fail "a purge did not forget that an admin had deleted ControllerMode = le"
+rtl_is_ours || fail "a purge did not forget that an admin had deleted $RTL_CONF"
 start_over
-ok "an admin's deletion of ControllerMode = le sticks, until a purge"
+ok "an admin's deletion of ControllerMode = le and of the adapter's settings sticks, until a purge"
 
 # The same goes for commenting the setting out, or changing it in place. A
 # removal then takes out the package's comment and leaves the admin's line.
@@ -336,6 +364,7 @@ install_as 1.10.4-1
 bt_delete_ours
 apt_install --reinstall "$UPGRADE" || fail "upgrading from 1.10.4"
 bt_le_only || fail "upgrading from 1.10.4 did not set ControllerMode = le"
+rtl_is_ours || fail "upgrading from 1.10.4 did not bring $RTL_CONF"
 start_over
 # ...and 1.11.0 to 1.11.2 did. Their lines can still be there...
 install_as 1.11.0-1

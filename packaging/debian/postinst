@@ -6,7 +6,8 @@
 # the first install. From then on config.toml is the admin's: no upgrade
 # touches it, and only a purge removes it.
 #
-# It also turns classic Bluetooth (BR/EDR) off in bluetoothd, likewise once,
+# It also turns classic Bluetooth (BR/EDR) off in bluetoothd, and gives Realtek
+# RTL8761B adapters a setting that keeps their links steady. Likewise once each,
 # see below.
 set -e
 
@@ -22,6 +23,36 @@ BT_MARK="# Added by neewer-bridge: classic Bluetooth off (Neewer lights are LE o
 # alone from then on, so a line the admin deleted stays deleted.
 STATE_DIR=/var/lib/neewer-bridge
 BT_DONE="$STATE_DIR/controller-mode-done"
+
+# What a Realtek RTL8761B on USB (TP-Link UB500, StarTech AV53C1 and many more) is
+# given along with its firmware. The kernel looks in this directory first, so the
+# system's own files stay as they are. postrm has the same content: change both
+# together.
+RTL_CONF=/lib/firmware/updates/rtl_bt/rtl8761bu_config.bin
+rtl_conf() { printf '\125\253\043\207\004\000\051\001\001\002'; }
+# Exists once this package has dealt with RTL_CONF, like BT_DONE.
+RTL_DONE="$STATE_DIR/rtl8761b-done"
+
+# By default such an adapter makes a new list of radio channels every 3 seconds and
+# announces it to every light. A light that misses one announcement has to give the
+# link up, and one with a weak signal did so about once an hour. This clears the
+# switch for it: the byte at 0x129 of the adapter's settings goes from 3 to 2. An
+# admin's own file is left alone. Returns 1 when there is nothing to do, 2 when it
+# could not be done.
+set_steady_channels() {
+    if [ -e "$RTL_CONF" ] || [ -L "$RTL_CONF" ]; then
+        rtl_conf | cmp -s - "$RTL_CONF" \
+            || echo "neewer-bridge: $RTL_CONF is already there, so it is left as it is."
+        return 1
+    fi
+    tmp="$RTL_CONF.neewer-bridge-tmp"
+    if ! mkdir -p "${RTL_CONF%/*}" || ! rtl_conf > "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$RTL_CONF"; then
+        rm -f "$tmp"
+        echo "neewer-bridge: could not write $RTL_CONF." >&2
+        return 2
+    fi
+    return 0
+}
 
 # Every Neewer light is Bluetooth LE only. On an adapter that also does classic
 # Bluetooth, discovery runs a classic inquiry alongside the LE scan, and on the
@@ -141,6 +172,19 @@ EOF
         # down, which is when the kernel lets BR/EDR be turned off.
         if [ -d /run/systemd/system ] && systemctl is-active --quiet bluetooth.service; then
             deb-systemd-invoke restart bluetooth.service >/dev/null || true
+        fi
+    fi
+
+    if [ ! -e "$RTL_DONE" ]; then
+        rc=0
+        set_steady_channels || rc=$?
+        [ "$rc" -eq 2 ] || touch "$RTL_DONE"
+        if [ "$rc" -eq 0 ]; then
+            cat <<EOF
+neewer-bridge: Realtek RTL8761B adapters will no longer change channels every
+  3 seconds, which dropped weak lights. If you have one, plug it in again or
+  reboot for that to take effect.
+EOF
         fi
     fi
 fi
