@@ -82,6 +82,7 @@ const WORDS = {
   not_heard: ['not heard', ''],
   stuck: ['stuck', 'bad'],
   no_bluetooth: ['no bluetooth', ''],
+  updating: ['updating', 'ok'],
 };
 const BLUETOOTH = {
   working: ['working', 'ok'],
@@ -273,7 +274,7 @@ async function ask(what, body) {
     r = await fetch('/api/' + what, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-neewer-bridge': '1' },
-      body: JSON.stringify(body || {}),
+      body: body instanceof Blob ? body : JSON.stringify(body || {}),
       signal: limit.signal,
     });
   } catch {
@@ -436,6 +437,101 @@ function lightForm(onchange) {
   return f;
 }
 
+const VERSION = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+/** The light that is being sent new firmware: nothing may get in its way. */
+const updating = () => status.lights.find((l) => l.update && l.update.stage === 'sending');
+const minutes = (seconds) => (seconds < 60 ? `${Math.ceil(seconds / 10) * 10} s` : `${Math.round(seconds / 60)} m`);
+
+/** New firmware for one light: pick a file, see whether it fits, send it, watch. */
+function firmwareForm(mac) {
+  const state = stateSlot();
+  const input = el('input', { type: 'file', accept: '.bin', hidden: true });
+  const pick = button('choose file', () => input.click());
+  const called = el('span', { class: 'file cut' });
+  const version = el('input', { class: 'mono', autocomplete: 'off', spellcheck: 'false', maxlength: 11, inputmode: 'decimal' });
+  const done = el('i'), bar = el('div', { class: 'bar', role: 'progressbar', 'aria-label': 'firmware sent' }, done);
+  const said = el('p', { class: 'said' });
+  // What was picked, and what the bridge made of it: { file, checked, wrong }.
+  let light = null, chosen = null;
+  const send = (start) => ask('firmware',
+    new Blob([JSON.stringify({ mac, file: chosen.file.name, version: version.value.trim(), start }) + '\n', chosen.file]));
+  const update = holdButton('update', async () => {
+    await send(true);
+    chosen = null;
+    show();
+  });
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    // So the same file can be picked again after it was changed.
+    input.value = '';
+    if (!file) return;
+    const mine = chosen = { file };
+    version.value = '';
+    show();
+    try {
+      mine.checked = await send(false);
+      if (mine === chosen) version.value = mine.checked.version || '';
+    } catch (e) {
+      mine.wrong = e.message;
+    }
+    if (mine === chosen) show();
+  });
+  version.addEventListener('input', () => show());
+
+  /** [state, details, percent] */
+  function words() {
+    const u = light.update, going = u && (u.stage === 'sending' || u.stage === 'restarting');
+    if (going && u.stage === 'sending') {
+      return [[`sending ${u.to}`, 'ok'], `${u.percent} %${u.left === null ? '' : `, ${minutes(u.left)} left`}, keep it powered`, u.percent];
+    }
+    if (going) {
+      if (bridgeNow() - u.at < 120) return [[`installing ${u.to}`, 'ok'], 'the light restarts by itself', 100];
+      return [['not back yet', 'warn'], 'hold its power button for a second', 100];
+    }
+    if (chosen) {
+      if (chosen.wrong) return [['not usable', 'bad'], chosen.wrong, 0];
+      const c = chosen.checked;
+      if (!c) return [['checking', ''], '', 0];
+      const about = `${Math.ceil(c.size / 1024)} KB, about ${c.minutes} m${light.firmware ? `, runs ${light.firmware} now` : ''}`;
+      return [c.sure ? ['fits this light', 'ok'] : ['not marked for a light, make sure', 'warn'], about, 0];
+    }
+    if (u && u.stage === 'done') {
+      // Not every light says what it runs; one that says something else has failed.
+      return light.firmware === u.to ? [[`${u.to} installed`, 'ok'], `${when(u.at)}, ${u.file}`, 100]
+        : [['restarted', 'ok'], `${when(u.at)}, it has not said yet that it runs ${u.to}`, 100];
+    }
+    if (u) return [['failed', 'bad'], `${when(u.at)}, ${u.why}, still on ${light.firmware || 'the old one'}`, 0];
+    return [['', ''], light.firmware ? `runs ${light.firmware}` : '', 0];
+  }
+  function show() {
+    const other = updating(), busy = !!other;
+    const [word, text, percent] = words();
+    state.set(word);
+    put(said, text);
+    attr(said, 'title', text);
+    attr(bar, 'aria-valuenow', percent);
+    done.style.width = percent + '%';
+    put(called, chosen ? chosen.file.name : light.update && light.update.stage === 'sending' ? light.update.file : 'no file');
+    attr(called, 'title', called.textContent);
+    const ready = !!(chosen && chosen.checked);
+    version.disabled = !ready;
+    cls(version, 'mono' + (ready && !VERSION.test(version.value.trim()) ? ' wrong' : ''));
+    pick.can(!busy, 'an update is going on');
+    update.can(!busy && ready && VERSION.test(version.value.trim()) && status.phase === 'running' && light.connected,
+      busy ? 'an update is going on' : !ready ? 'choose a file first' : !light.connected ? 'it is not connected' : 'say which version it is');
+  }
+  return {
+    node: el('section', { class: 'sheet' }, el('div', { class: 'head' }, el('h2', null, 'firmware'), state.node),
+      el('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, input, pick.node, called,
+        el('label', { class: 'field version' }, 'version', version), update.node), bar, said),
+    changed: () => !!chosen,
+    set(l) {
+      light = l;
+      show();
+    },
+  };
+}
+
 /** The lights that already use any of these channels. */
 const sharing = (v, except) => (status ? status.lights : []).filter((l) => l.mac !== except && l.universe === v.universe &&
   l.address < v.address + channelsOf(v.profile) && v.address < l.address + l.channels);
@@ -563,13 +659,15 @@ function lightView(first) {
   }, 'main');
   save.node.type = 'submit'; // so Enter in a field presses it
   form.node.append(save.node);
+  const firmware = firmwareForm(mac);
   const remove = holdButton('remove', async () => {
     await ask('remove', { mac });
     notice.say(`${light.label} removed`, 'ok');
     location.hash = '#/';
   }, 'danger');
   const refresh = () => {
-    save.can(form.changed() && form.ok(), form.ok() ? 'nothing changed' : 'that does not fit in a universe');
+    save.can(form.changed() && form.ok() && !updating(),
+      !form.ok() ? 'that does not fit in a universe' : updating() ? 'an update is going on' : 'nothing changed');
     const others = form.ok() ? sharing(form.read(), mac) : [];
     shares.set(others.length ? [`shares channels with ${others.map((l) => l.label).join(', ')}`, 'warn'] : ['', '']);
   };
@@ -579,10 +677,11 @@ function lightView(first) {
     el('section', { class: 'sheet' }, el('h2', null, 'link'), el('div', { class: 'numbers' }, ...numbers.map((n) => n.node)),
       el('div', { class: 'inset' }, strip.node), plot.node, el('div', { class: 'inset' }, times.node)),
     el('section', { class: 'sheet' }, el('div', { class: 'head' }, el('h2', null, 'dmx'), shares.node), form.node),
+    firmware.node,
     el('section', { class: 'sheet' }, el('div', { class: 'head' }, el('h2', null, 'light'), remove.node), el('dl', { class: 'facts two' }, ...about.rows)));
   return {
     node,
-    changed: form.changed,
+    changed: () => form.changed() || firmware.changed(),
     set(l) {
       light = l;
       times.tick();
@@ -590,9 +689,12 @@ function lightView(first) {
       put(name, l.label);
       attr(name, 'title', l.label);
       state.set(WORDS[l.word]);
-      const running = status.phase === 'running';
-      blink.can(running && l.connected, 'it is not connected');
-      reconnect.can(running, 'the bridge is not running');
+      const running = status.phase === 'running', busy = !!updating();
+      const its = l.update && l.update.stage === 'sending';
+      blink.can(running && l.connected && !its, its ? 'it is being updated' : 'it is not connected');
+      reconnect.can(running && !busy, busy ? 'an update is going on' : 'the bridge is not running');
+      remove.can(!busy, 'an update is going on');
+      firmware.set(l);
       sw.set(l);
       const c = l.color, known = c && !c.untouched;
       sent.set(!known ? ['nothing sent yet', ''] : l.delivered ? ['sent', 'ok'] : l.connected ? ['sending', 'warn'] : ['on reconnect', '']);
@@ -852,8 +954,10 @@ function buildPage() {
       attr(artnet.node, 'title', status.artnet.last ? 'last ' + full(status.artnet.last) : null);
       about.set([status.adapter ? status.adapter.name || status.adapter.id : '-', status.artnet.from.join(', ') || '-', status.resets.length,
         span(bridgeNow() - status.started), status.version]);
-      restart.can(status.phase === 'running' || status.phase === 'failed' || status.phase === 'no_adapter', 'it is already restarting');
-      reset.can(meta.reset && status.phase === 'running', meta.reset ? 'there is no adapter to reset' : 'only on Linux');
+      const busy = !!updating();
+      restart.can(!busy && ['running', 'failed', 'no_adapter'].includes(status.phase), busy ? 'an update is going on' : 'it is already restarting');
+      reset.can(!busy && meta.reset && status.phase === 'running',
+        busy ? 'an update is going on' : meta.reset ? 'there is no adapter to reset' : 'only on Linux');
       route();
     },
   };

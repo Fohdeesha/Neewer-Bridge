@@ -71,6 +71,8 @@ pub struct ScanCoordinator {
     patient: AtomicUsize,
     /// Pulsed when either changes.
     changed: Notify,
+    /// Outstanding [`Hush`]es: no scan while there are any.
+    hushed: AtomicUsize,
     /// Outstanding [`SessionGuard`]s. Not "nobody is searching": a light
     /// parked on a stale record is neither searching nor connected.
     connected: AtomicUsize,
@@ -87,6 +89,7 @@ impl ScanCoordinator {
             hurried: AtomicUsize::new(0),
             patient: AtomicUsize::new(0),
             changed: Notify::new(),
+            hushed: AtomicUsize::new(0),
             connected: AtomicUsize::new(0),
             dark_from: Mutex::new(clock::now()),
             scanned: Mutex::default(),
@@ -131,6 +134,19 @@ impl ScanCoordinator {
     /// How many need a scan at all.
     pub fn searching(&self) -> usize {
         self.hurried() + self.patient()
+    }
+
+    /// Keep the radio free of scans until the guard is dropped, whoever is
+    /// waiting for one: a light is being sent new firmware, which takes minutes
+    /// and suffers from every pause.
+    pub fn hush(self: &Arc<Self>) -> Hush {
+        self.hushed.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_one();
+        Hush(Arc::clone(self))
+    }
+
+    fn is_hushed(&self) -> bool {
+        self.hushed.load(Ordering::SeqCst) > 0
     }
 
     /// Count a live session until the guard is dropped.
@@ -191,7 +207,7 @@ impl ScanCoordinator {
             tokio::select! {
                 _ = &mut over => return true,
                 _ = self.changed.notified() => {
-                    if self.searching() == 0 || (hurried && !whole && self.hurried() == 0) {
+                    if self.is_hushed() || self.searching() == 0 || (hurried && !whole && self.hurried() == 0) {
                         return false;
                     }
                 }
@@ -207,6 +223,8 @@ impl ScanCoordinator {
             let now = clock::now();
             let wait = if self.searching() == 0 {
                 *waiting_since = None;
+                IDLE_RECHECK
+            } else if self.is_hushed() {
                 IDLE_RECHECK
             } else {
                 let waited = now.saturating_duration_since(*waiting_since.get_or_insert(now));
@@ -246,6 +264,17 @@ impl Drop for SearchGuard {
     fn drop(&mut self) {
         self.coord.waiting(self.hurry).fetch_sub(1, Ordering::SeqCst);
         self.coord.changed.notify_one();
+    }
+}
+
+/// See [`ScanCoordinator::hush`].
+#[derive(Debug)]
+pub struct Hush(Arc<ScanCoordinator>);
+
+impl Drop for Hush {
+    fn drop(&mut self) {
+        self.0.hushed.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed.notify_one();
     }
 }
 
@@ -624,6 +653,25 @@ mod tests {
         assert_eq!(radio.starts(), 10, "one every 8 + 15 s, the first at once");
         assert_eq!(coord.scanned(clock::now()), 10 * WINDOW);
         assert!(!radio.is_on());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_keeps_the_radio_to_itself() {
+        let (radio, coord, _task) = scanner(RecoveryMode::Off);
+        let _guard = coord.begin_search();
+        tokio::time::sleep(2 * SEC).await;
+        assert!(radio.is_on());
+        // It ends the scan that is running, and none starts for as long as it takes.
+        let (one, other) = (coord.hush(), coord.hush());
+        tokio::time::sleep(SEC / 2).await;
+        assert!(!radio.is_on());
+        tokio::time::sleep(400 * SEC).await;
+        drop(one);
+        tokio::time::sleep(400 * SEC).await;
+        assert_eq!(radio.starts(), 1, "one of the two still holds it");
+        drop(other);
+        tokio::time::sleep(WINDOW + PAUSE).await;
+        assert!(radio.starts() > 1, "and then the search goes on");
     }
 
     #[tokio::test(start_paused = true)]

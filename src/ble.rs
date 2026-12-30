@@ -1554,34 +1554,26 @@ pub async fn write_command_chunked(p: &Peripheral, write: &Characteristic, data:
     Ok(())
 }
 
-/// Write one OTA logical frame (`0x96` header or `0x97`/`0xCF` block), fragmenting
-/// it into ≤[`MAX_ATT_WRITE`]-byte GATT writes exactly as the device expects (it
-/// reassembles by the frame's header length byte).
+/// Write one frame of a firmware update in pieces of [`MAX_ATT_WRITE`] bytes, one
+/// every `gap`. The light puts them together again by the length in the frame's
+/// header, and drops the lot when a piece is over 200 ms late.
 ///
-/// Unlike [`write_command_chunked`] this prefers **write-WITH-response** per chunk
-/// when the characteristic supports it, so every fragment is ATT-acknowledged
-/// before the next — the reliability that a firmware flash wants. It falls back to
-/// write-without-response for chars that only advertise that. The block-level
-/// device ACK (`0x06`) is the primary flow-control; this just makes each block's
-/// bytes land intact. `chunk_delay` spaces fragments (small, e.g. 4–8 ms).
-pub async fn write_ota_frame(
-    p: &Peripheral,
-    write: &Characteristic,
-    data: &[u8],
-    chunk_delay: Duration,
-) -> Result<()> {
-    let wt = if write.properties.contains(CharPropFlags::WRITE) {
-        WriteType::WithResponse
-    } else {
+/// So no piece waits for the light's word on the one before: that takes at least
+/// one more turn of the radio each time, and on a weak link soon longer than
+/// those 200 ms. The radio itself repeats what was not received, in order, and the
+/// light answers every whole block.
+pub async fn write_ota_frame(p: &Peripheral, write: &Characteristic, data: &[u8], gap: Duration) -> Result<()> {
+    let wt = if write.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
         WriteType::WithoutResponse
+    } else {
+        WriteType::WithResponse
     };
+    let mut due = tokio::time::Instant::now();
     for chunk in data.chunks(MAX_ATT_WRITE) {
-        bounded(p.write(write, chunk, wt), GATT_TIMEOUT)
-            .await
-            .with_context(|| format!("writing OTA fragment of {}", hexstr(data)))?;
-        if !chunk_delay.is_zero() {
-            tokio::time::sleep(chunk_delay).await;
-        }
+        tokio::time::sleep_until(due).await;
+        due = tokio::time::Instant::now() + gap;
+        bounded(p.write(write, chunk, wt), GATT_TIMEOUT).await.context("sending a piece of the firmware")?;
+        WRITES_ACCEPTED.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }

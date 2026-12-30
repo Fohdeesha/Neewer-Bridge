@@ -64,6 +64,15 @@ impl Actions for Fake {
     fn remove<'a>(&'a self, mac: &'a str) -> BoxFuture<'a, Done> {
         self.did(format!("remove {mac}"))
     }
+    fn update(&self, up: Upload) -> BoxFuture<'_, Done<Checked>> {
+        let says = self.says.lock().unwrap().clone();
+        self.asked.lock().unwrap().push(format!(
+            "update {} {:?} {:?} {} bytes from {:?} start {}",
+            up.mac, up.file, up.version, up.bytes.len(), up.bytes.first(), up.start
+        ));
+        let checked = Checked { version: Some("0.1.4".into()), runs: None, size: up.bytes.len(), sure: true, minutes: 3 };
+        Box::pin(async move { says.map_or(Ok(checked), Err) })
+    }
     fn restart(&self) -> BoxFuture<'_, Done> {
         self.did("restart".into())
     }
@@ -197,6 +206,50 @@ async fn the_page_and_its_files_are_served_once_each() {
     assert_eq!(raw(s.at, &format!("DELETE /api/status HTTP/1.1\nHost: {}", s.at), b"").await.code, 405);
 }
 
+#[tokio::test]
+async fn firmware_comes_as_a_file_behind_one_line_about_it() {
+    let s = served("").await;
+    let send = |body: Vec<u8>| async move {
+        let head = format!("POST /api/firmware HTTP/1.1\nHost: {}\nX-Neewer-Bridge: 1\nContent-Length: {}", s.at, body.len());
+        raw(s.at, &head, &body).await
+    };
+    let line = format!(r#"{{"mac":"{A}","file":"TL21C_V0.1.4.bin","version":"0.1.4","start":true}}"#);
+    // Every byte arrives, line feeds too, and the most a light can have fits.
+    for size in [0, 5000, firmware::MAX_SIZE] {
+        let mut body = format!("{line}\n").into_bytes();
+        body.extend((0..size).map(|i| (i + 10) as u8));
+        let r = send(body).await;
+        let first = (size > 0).then_some(10u8);
+        assert_eq!(s.fake.asked(), [format!("update {A} \"TL21C_V0.1.4.bin\" \"0.1.4\" {size} bytes from {first:?} start true")]);
+        assert_eq!((r.code, r.body), (200, format!(r#"{{"version":"0.1.4","runs":null,"size":{size},"sure":true,"minutes":3}}"#)));
+    }
+    // Only looked at, unless told to start.
+    send(format!("{{\"mac\":\"{A}\",\"file\":\"x.bin\"}}\nabc").into_bytes()).await;
+    assert_eq!(s.fake.asked(), [format!("update {A} \"x.bin\" \"\" 3 bytes from Some(97) start false")]);
+
+    for body in [&b"no line in it"[..], b"", b"\n", b"{}\nabc", b"{\"mac\":\"x\",\"file\":\"y\",\"more\":1}\nabc"] {
+        assert_eq!(send(body.to_vec()).await.code, 400, "{:?}", String::from_utf8_lossy(body));
+    }
+    let long = [line.as_bytes(), &vec![b' '; MAX_UPLOAD_HEAD], b"\nabc"].concat();
+    assert_eq!(send(long).await.code, 400);
+    let big = send(vec![b' '; MAX_UPLOAD_HEAD + firmware::MAX_SIZE + 1]).await;
+    assert_eq!((big.code, big.body), (413, r#"{"error":"that file is too big for firmware"}"#.into()));
+    assert_eq!(s.fake.asked(), [""; 0]);
+
+    // A refusal comes back in words, and nothing else may be that long.
+    *s.fake.says.lock().unwrap() = Some(Refusal::Invalid("that file is for the TL60".into()));
+    let no = send(format!("{line}\nabc").into_bytes()).await;
+    assert_eq!((no.code, no.body), (422, r#"{"error":"that file is for the TL60"}"#.into()));
+    let long = format!(r#"{{"mac":"{A}{}"}}"#, " ".repeat(200_000));
+    assert_eq!(post(s.at, "/api/blink", &long, "").await.code, 413);
+    // Not from another site, and not without the password.
+    let bare = format!("POST /api/firmware HTTP/1.1\nHost: {}\nContent-Length: {}", s.at, line.len());
+    assert_eq!(raw(s.at, &bare, line.as_bytes()).await.code, 403);
+    let locked = served("sesame").await;
+    let head = format!("POST /api/firmware HTTP/1.1\nHost: {}\nX-Neewer-Bridge: 1\nContent-Length: {}", locked.at, line.len());
+    assert_eq!(raw(locked.at, &head, line.as_bytes()).await.code, 401);
+}
+
 #[test]
 fn the_page_can_draw_and_name_everything_the_bridge_can_say() {
     let js = include_str!("../../web/app.js");
@@ -215,6 +268,7 @@ fn the_page_can_draw_and_name_everything_the_bridge_can_say() {
         LightWord::NotHeard,
         LightWord::Stuck,
         LightWord::NoBluetooth,
+        LightWord::Updating,
     ] {
         has("word", serde_json::to_string(&w).unwrap());
     }
@@ -626,6 +680,9 @@ impl Demo {
         self.apply(t0);
         s.set_adapter("hci0", "AV53C1");
         s.set_phase(Phase::Running, t0);
+        for (i, name) in ["NW-20240047&00000000", "NW-20240047&00000000", "NEEWER-TL21C", "NW-20240061&00000000"].iter().enumerate() {
+            s.found(&format!("C0:FF:EE:00:00:0{}", i + 1), name, t0);
+        }
         let steady = ["C0:FF:EE:00:00:01", "C0:FF:EE:00:00:02", "C0:FF:EE:00:00:04"];
         for (i, m) in steady.iter().enumerate() {
             s.connected(m, Some(-50 - 5 * i as i16), at(1));
@@ -649,7 +706,8 @@ impl Demo {
             s.tick(at(m + 4));
         }
         s.connected("C0:FF:EE:00:00:03", Some(-70), Instant::now());
-        s.firmware("C0:FF:EE:00:00:01", (2, 0, 5));
+        s.firmware("C0:FF:EE:00:00:01", (2, 0, 5), t0);
+        s.firmware("C0:FF:EE:00:00:03", (0, 1, 3), t0);
         s.external_power("C0:FF:EE:00:00:01");
         s.battery("C0:FF:EE:00:00:04", 82);
         s.temperature("C0:FF:EE:00:00:04", 31);
@@ -737,6 +795,36 @@ impl Actions for Demo {
         self.lights.lock().unwrap().retain(|l| l.mac != mac);
         self.again();
         Box::pin(async { Ok(()) })
+    }
+    fn update(&self, up: Upload) -> BoxFuture<'_, Done<Checked>> {
+        use crate::firmware::Progress;
+        Box::pin(async move {
+            let (mac, file, start) = (up.mac.clone(), up.file.clone(), up.start);
+            let (checked, image) = crate::control::look_over(&self.status, up)?;
+            if !start {
+                return Ok(checked);
+            }
+            let s = self.status.clone();
+            tokio::spawn(async move {
+                let [a, b, c] = image.version();
+                s.update_begins(&mac, &file, (a, b, c), image.size(), Instant::now());
+                for i in 1..=100 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    s.update_progress(&mac, Progress { sent: image.size() * i / 100, size: image.size(), resends: 0 });
+                    // A file with "bad" in its name breaks off, for the look of it.
+                    if i == 40 && file.contains("bad") {
+                        s.update_ends(&mac, Err("the light stopped answering"), Instant::now());
+                        return;
+                    }
+                }
+                s.update_ends(&mac, Ok(()), Instant::now());
+                s.hung_up(&mac, Instant::now());
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                s.connected(&mac, Some(-60), Instant::now());
+                s.firmware(&mac, (a, b, c), Instant::now());
+            });
+            Ok(checked)
+        })
     }
     fn restart(&self) -> BoxFuture<'_, Done> {
         self.again();

@@ -1,8 +1,11 @@
-//! What the name of a firmware file says: its version, and the model it is for.
+//! Is this file for this light? And which version is it?
 //!
-//! The light accepts any image whose bytes add up, so an image named for another
-//! model has to be refused here ([`model_gate`]). Names are all there is to go
-//! by: the images carry no model.
+//! The light accepts any image whose bytes add up, so an image for another model
+//! has to be refused here ([`check_model`]). The best witness is the image itself:
+//! at start the program gives its radio the name the light advertises, so that
+//! name stands in it, down to the hardware revision (`NW-20240061` is the third
+//! TL60 RGB). All but three of the 108 images Neewer publishes have it. The name
+//! of the file is the second witness, and the only one for the version.
 
 use std::sync::OnceLock;
 
@@ -215,23 +218,82 @@ fn light_model(ble_name: &str) -> Option<&'static (&'static str, Designation)> {
 const PUBLISHED_AS: [(&str, &str); 4] =
     [("AP150B", "AP100B"), ("AP150C", "AP100C"), ("MS150C", "SL90"), ("PL60B", "AP100B")];
 
-/// What the image's file name and the light's Bluetooth name say about each
-/// other.
+/// Whether an image is for a light.
 #[derive(Debug, PartialEq, Eq)]
-enum ModelCheck {
-    /// The file is named for the light's model. Not the whole story: each hardware
-    /// revision (`TL60-2`, `TL60-3`) has its own image, and the catalog folds them
-    /// into one model.
-    Same { light: &'static str },
-    /// They name different models.
-    Different { image: String, light: &'static str },
-    /// The names do not settle it.
+pub enum ModelCheck {
+    /// It is.
+    Same { light: String },
+    /// It is for another one.
+    Different { image: String, light: String },
+    /// Nothing settles it.
     Unknown { why: String },
 }
 
-/// Compare the model an image file is named for with the light's. The light
-/// itself only checks that the bytes add up, so nothing else would notice.
-fn check_model(file: &str, ble_name: &str) -> ModelCheck {
+/// What the Bluetooth names of Neewer lights begin with.
+const PREFIXES: [&str; 4] = ["NEEWER-", "NWR-", "NW-", "NH-"];
+
+/// Every Bluetooth name that stands in an image, without the network id some have
+/// behind a `&`. Most images hold one, a few also that of a relative.
+pub fn names_inside(image: &[u8]) -> Vec<String> {
+    let of_a_name = |b: &u8| b.is_ascii_alphanumeric() || b" -_.()+".contains(b);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(next) = image[at..].iter().position(|&b| b == b'N') {
+        at += next;
+        let here = &image[at..];
+        let Some(prefix) = PREFIXES.iter().find(|p| here.starts_with(p.as_bytes())) else {
+            at += 1;
+            continue;
+        };
+        let end = here.iter().take(40).position(|b| !of_a_name(b)).unwrap_or(prefix.len());
+        let name = String::from_utf8_lossy(&here[..end.max(prefix.len())]).trim_end().to_string();
+        at += prefix.len();
+        // Three letters are little; in a megabyte of anything they turn up by chance.
+        if name.len() >= prefix.len() + 3 && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Whether an image is for the light with this Bluetooth name. `inside` is what
+/// [`names_inside`] found in it, `file` what it is called.
+pub fn check_model(inside: &[String], file: &str, ble_name: &str) -> ModelCheck {
+    // Behind the `&` is a network id.
+    let own = ble_name.split('&').next().unwrap_or_default().trim_end();
+    let model = |name: &str| Catalog::builtin().identify(name).map(|m| m.name.as_str());
+    let shown = |name: &str| match model(name) {
+        // `NEEWER-TL21C` says it all; a number wants the model in front.
+        Some(m) if !name.ends_with(m) => format!("{m} ({name})"),
+        Some(m) => m.to_string(),
+        None => name.to_string(),
+    };
+    // An older program may call the light by its model where a newer one has the
+    // number, so those two say nothing about each other's revision.
+    let numbered = |name: &str| name.trim_start_matches(|c| c != '-').starts_with("-20");
+    let relative = |n: &&String| numbered(n) != numbered(own) && model(n).is_some() && model(n) == model(own);
+    let by_inside = match inside {
+        [] => ModelCheck::Unknown { why: "only the name of the file could say so".into() },
+        _ if inside.iter().any(|n| n == own) => ModelCheck::Same { light: shown(own) },
+        [first, ..] => match inside.iter().find(relative) {
+            Some(n) => ModelCheck::Unknown { why: format!("it is for the {}, and the light calls itself {own}", shown(n)) },
+            None if own.is_empty() => {
+                ModelCheck::Unknown { why: format!("it is for the {}, and the light has no name", shown(first)) }
+            }
+            None => ModelCheck::Different { image: shown(first), light: shown(own) },
+        },
+    };
+    // The name of the file can speak against an image, never for it: that of the
+    // T100C has the name of the MS60C left in it.
+    match (by_inside, check_file_name(file, ble_name)) {
+        (different @ ModelCheck::Different { .. }, _) | (_, different @ ModelCheck::Different { .. }) => different,
+        (ModelCheck::Unknown { .. }, ModelCheck::Unknown { why }) if inside.is_empty() => ModelCheck::Unknown { why },
+        (by_inside, _) => by_inside,
+    }
+}
+
+/// Compare the model an image file is named for with the light's.
+fn check_file_name(file: &str, ble_name: &str) -> ModelCheck {
     let Some((light, own)) = light_model(ble_name) else {
         let why = format!("the light's Bluetooth name {ble_name:?} is not in the model list");
         return ModelCheck::Unknown { why };
@@ -239,9 +301,9 @@ fn check_model(file: &str, ble_name: &str) -> ModelCheck {
     let named = designations(file);
     if named.iter().any(|d| d.may_be(own)) {
         return match models_named(&named) {
-            Named::Outright(model) if model == *light => ModelCheck::Same { light },
-            Named::Outright(model) => ModelCheck::Different { image: model.to_string(), light },
-            Named::Perhaps(models) if models == [*light] => ModelCheck::Same { light },
+            Named::Outright(model) if model == *light => ModelCheck::Same { light: light.to_string() },
+            Named::Outright(model) => ModelCheck::Different { image: model.to_string(), light: light.to_string() },
+            Named::Perhaps(models) if models == [*light] => ModelCheck::Same { light: light.to_string() },
             Named::Perhaps(mut models) => {
                 models.retain(|m| m != light);
                 let why = format!("the file name fits the {} and the light is a {light}", models.join(", "));
@@ -258,29 +320,25 @@ fn check_model(file: &str, ble_name: &str) -> ModelCheck {
         let why = format!("Neewer names {light} images {:?} as well", image.text);
         return ModelCheck::Unknown { why };
     }
-    ModelCheck::Different { image: image.text.clone(), light }
+    ModelCheck::Different { image: image.text.clone(), light: light.to_string() }
 }
 
-/// Refuse an image for another model, unless told to go ahead. When the names
-/// cannot settle it, say so and leave it to the user.
-pub(super) fn model_gate(file: &str, ble_name: &str, ignore_model: bool) -> Result<()> {
-    match check_model(file, ble_name) {
-        ModelCheck::Same { light } => info!(
-            light,
-            "the file is named for this light's model (hardware revisions, like the 3 in TL60-3, \
-             are not checked)"
-        ),
+/// Refuse an image for another model, unless told to go ahead. When nothing
+/// settles it, say so and leave it to the user.
+pub fn model_gate(inside: &[String], file: &str, ble_name: &str, ignore_model: bool) -> Result<()> {
+    match check_model(inside, file, ble_name) {
+        ModelCheck::Same { light } => info!(%light, "the image is for this light"),
         ModelCheck::Unknown { why } => warn!(
             "cannot tell whether this image is for this light: {why}. Make sure it is; the light \
              accepts any image whose bytes add up"
         ),
         ModelCheck::Different { image, light } if ignore_model => {
-            warn!(%image, light, "the file is named for another model; going ahead (--ignore-model)")
+            warn!(%image, %light, "the image is for another light; going ahead (--ignore-model)")
         }
         ModelCheck::Different { image, light } => bail!(
-            "{file} is named for the {image}, but this light is a {light} (Bluetooth name \
-             {ble_name:?}). The light would accept it all the same: it only checks that the bytes \
-             add up. If you are sure it is the right image, add --ignore-model"
+            "{file} is for the {image}, but this light is a {light} (Bluetooth name {ble_name:?}). \
+             The light would accept it all the same: it only checks that the bytes add up. If you \
+             are sure it is the right image, add --ignore-model"
         ),
     }
     Ok(())
@@ -292,7 +350,7 @@ mod tests {
 
     /// The outcome without its wording.
     fn verdict(file: &str, ble_name: &str) -> &'static str {
-        match check_model(file, ble_name) {
+        match check_file_name(file, ble_name) {
             ModelCheck::Same { .. } => "same",
             ModelCheck::Different { .. } => "different",
             ModelCheck::Unknown { .. } => "unknown",
@@ -315,19 +373,65 @@ mod tests {
             // `L1` is a board in there, not a GL1.
             ("NEEWER-GL1C", "CB300C_20250925_L1KYS_Ver1223.bin", "CB300C", "GL1C"),
         ] {
-            let image = image.to_string();
-            assert_eq!(check_model(file, ble_name), ModelCheck::Different { image, light }, "{file} on {ble_name}");
+            let expected = ModelCheck::Different { image: image.into(), light: light.into() };
+            assert_eq!(check_file_name(file, ble_name), expected, "{file} on {ble_name}");
         }
 
         let (file, ble_name) = ("TL120-2_V2.0.5_20250905.bin", "NW-20240061&00000000");
-        let shown = format!("{:#}", model_gate(file, ble_name, false).unwrap_err());
+        let shown = format!("{:#}", model_gate(&[], file, ble_name, false).unwrap_err());
         for part in [file, "TL120", "TL60 RGB", ble_name, "--ignore-model"] {
             assert!(shown.contains(part), "{part:?} missing: {shown}");
         }
-        model_gate(file, ble_name, true).expect("--ignore-model goes ahead");
+        model_gate(&[], file, ble_name, true).expect("--ignore-model goes ahead");
         // Not knowing is a warning, never a refusal.
-        model_gate("app.bin", ble_name, false).unwrap();
-        model_gate(file, "", false).unwrap();
+        model_gate(&[], "app.bin", ble_name, false).unwrap();
+        model_gate(&[], file, "", false).unwrap();
+    }
+
+    #[test]
+    fn the_name_inside_an_image_settles_it() {
+        // As they stand in real images: the command that names the radio, a format
+        // string, a leftover of another light.
+        let tl60_3 = b"\x80\x0e\0\x20AT+NAME\0NW-20240061&%s\r\n\0NW-\x01NNNW-20240061\0NEEWER-%s".as_slice();
+        let tl21c = b"xxAT+NAMENEEWER-TL21C\r\n".as_slice();
+        let tl97c_2 = b"NEEWER-RL45C\0NEEWER-TL97C-2\0".as_slice();
+        let t100c = b"AT+NAME-NEEWER-T100C\r\nAT+NAME-NW-20210035&00000000\r\n".as_slice();
+        assert_eq!(names_inside(tl60_3), ["NW-20240061"]);
+        assert_eq!(names_inside(tl21c), ["NEEWER-TL21C"]);
+        assert_eq!(names_inside(tl97c_2), ["NEEWER-RL45C", "NEEWER-TL97C-2"]);
+        assert_eq!(names_inside(t100c), ["NEEWER-T100C", "NW-20210035"]);
+        assert_eq!(names_inside(b"nothing in here, NW-1, NEEWER"), [""; 0]);
+        // Up to the last byte, and one that goes on for ever.
+        assert_eq!(names_inside(b"NEEWER-"), [""; 0]);
+        assert_eq!(names_inside(&[b'N'; 5000]), [""; 0]);
+
+        let check = |image: &[u8], file, light| match check_model(&names_inside(image), file, light) {
+            ModelCheck::Same { light } => format!("same: {light}"),
+            ModelCheck::Different { image, light } => format!("{image}, not {light}"),
+            ModelCheck::Unknown { why } => format!("unknown: {why}"),
+        };
+        // Whatever the file is called.
+        for file in ["TL60-3_V3.0.5_20250908.bin", "app.bin", ""] {
+            assert_eq!(check(tl60_3, file, "NW-20240061&00000000"), "same: TL60 RGB (NW-20240061)");
+        }
+        assert_eq!(check(tl21c, "TL21C_V0.1.4.bin", "NEEWER-TL21C"), "same: TL21C");
+        // Another revision of the same light, which the name of the file does not show.
+        assert_eq!(
+            check(tl60_3, "TL60_V3.0.5.bin", "NW-20210036&00000000"),
+            "TL60 RGB (NW-20240061), not TL60 RGB (NW-20210036)"
+        );
+        assert_eq!(check(tl97c_2, "app.bin", "NEEWER-TL97C"), "RL45C, not TL97C");
+        // Another light, however the file is called.
+        assert_eq!(check(tl21c, "TL60-3_V3.0.5.bin", "NW-20240061&0"), "TL21C, not TL60 RGB (NW-20240061)");
+        // This light by the inside, another one by the file.
+        assert_eq!(check(t100c, "t100c-2.bin", "NW-20210035&00000000"), "T100C, not MS60C");
+        assert_eq!(check(t100c, "t100c-2.bin", "NEEWER-T100C"), "same: T100C");
+        // The same light with the name of an older program: fine, but not certain.
+        assert!(check(tl60_3, "TL60-3_V3.0.5.bin", "NEEWER-TL60 RGB").starts_with("unknown: it is for the TL60 RGB (NW-"));
+        assert!(check(tl21c, "TL21C_V0.1.3.bin", "").starts_with("unknown"));
+        // Nothing inside: the name of the file can speak against it, never for it.
+        assert_eq!(check(b"", "TL60-3_V3.0.5.bin", "NW-20240061&0"), "unknown: only the name of the file could say so");
+        assert_eq!(check(b"", "TL120-2_V2.0.5.bin", "NW-20240061&0"), "TL120, not TL60 RGB");
     }
 
     /// Names of real images on Neewer's download server, with the model each one

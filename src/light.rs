@@ -14,6 +14,9 @@
 //!   accepted (BlueZ);
 //! - **compares** the platform's word with the kernel's (`links.rs`).
 //!
+//! It is also what sends a light new firmware ([`Session::update`]), since it holds
+//! the link; the light gets nothing else meanwhile.
+//!
 //! What it does not do is judge a light by its replies. Some never answer, and
 //! recycling a link that works for being quiet was tried and did more harm than
 //! good. A light that ignores everything with the adapter right next to it needs
@@ -37,9 +40,10 @@ use tracing::{debug, error, info, trace, warn};
 use crate::ble::{self, ConnectError, DisconnectOutcome, LinkState, NeewerChars, NotifyStream};
 use crate::clock;
 use crate::config::{parse_mac, LightCfg};
-use crate::control::{LightCmd, Mailbox};
+use crate::control::{LightCmd, Mailbox, NewFirmware};
 use crate::desired::Desired;
 use crate::driver::Driver;
+use crate::firmware::{self, Link, Progress, FRAGMENT_GAP};
 use crate::hci::Heard;
 use crate::links::{self, HalfClosed, KernelLinks, LinkEdge, LinkWatch};
 use crate::logging::{one_line, Repeats};
@@ -75,6 +79,9 @@ const LINK_CHECK: Duration = Duration::from_secs(5);
 const SETTLED: Duration = Duration::from_secs(5);
 /// How often a light parked on a stale record looks whether it has cleared.
 const STALE_RECHECK: Duration = Duration::from_secs(60);
+
+/// Between the light saying it has all of its new firmware and letting go of it.
+const INSTALLS: Duration = Duration::from_secs(2);
 
 /// Between status queries, so the light's reply queue keeps up.
 const QUERY_SPACING: Duration = Duration::from_millis(60);
@@ -142,6 +149,8 @@ enum End {
     HalfClosed(HalfClosed),
     /// Somebody wants it connected again ([`LightCmd::Reconnect`]).
     Asked,
+    /// It has new firmware, and restarts with it.
+    Updated,
 }
 
 /// What a session leaves for the light's task to do.
@@ -175,8 +184,8 @@ impl LightActor {
     }
 
     /// Sleep, unless a reconnect is asked for (`true`): there is no use in
-    /// waiting then. A blink cannot be done without a link, and its question is
-    /// dropped, which is an answer.
+    /// waiting then. Neither a blink nor an update can be done without a link, and
+    /// their question is dropped, which is an answer.
     async fn sleep_or_asked(&self, dur: Duration) -> bool {
         let deadline = tokio::time::sleep(dur);
         tokio::pin!(deadline);
@@ -185,7 +194,7 @@ impl LightActor {
                 _ = &mut deadline => return false,
                 cmd = self.wishes.next() => match cmd {
                     LightCmd::Reconnect => return true,
-                    LightCmd::Blink(_) => {}
+                    LightCmd::Blink(_) | LightCmd::Update(_) => {}
                 },
             }
         }
@@ -267,7 +276,7 @@ impl LightActor {
             self.repeats.clear();
         }
         match end {
-            End::Asked => self.shared.status.hung_up(&self.cfg.mac, now),
+            End::Asked | End::Updated => self.shared.status.hung_up(&self.cfg.mac, now),
             _ => self.shared.status.dropped(&self.cfg.mac, now),
         }
         match end {
@@ -275,6 +284,11 @@ impl LightActor {
                 self.said_gone = true;
                 info!(light = %self.label, lasted_secs, "dropping the link to connect again, as asked");
                 Then::AtOnce
+            }
+            End::Updated => {
+                self.said_gone = true;
+                info!(light = %self.label, "the light has its new firmware and restarts with it");
+                Then::Pause
             }
             End::HalfClosed(gone) => {
                 self.said_gone = true;
@@ -745,6 +759,10 @@ impl<'a> Session<'a> {
                             return Err(anyhow::anyhow!("blinking failed: {e}").into());
                         }
                     }
+                    LightCmd::Update(new) => {
+                        self.update(*new).await.context("the update did not go through")?;
+                        return Err(End::Updated);
+                    }
                 },
             }
         }
@@ -769,6 +787,56 @@ impl<'a> Session<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Send the light new firmware. It gets nothing else until that is over, and
+    /// no other light is searched for: a scan takes the radio away for seconds.
+    /// Whatever goes wrong, the light stays on its old firmware, but it may have
+    /// stopped listening, so the session ends either way.
+    async fn update(&mut self, new: NewFirmware) -> Result<()> {
+        let _quiet = self.actor.shared.scan.hush();
+        let _truce = self.actor.shared.recovery.truce();
+        let (label, mac, status) = (&self.actor.label, &self.actor.cfg.mac, &self.actor.shared.status);
+        let [major, minor, patch] = new.image.version();
+        status.update_begins(mac, &new.file, (major, minor, patch), new.image.size(), clock::now());
+        // From here on the page follows the status.
+        let _ = new.taken.send(());
+        info!(
+            light = %label, file = %new.file, version = %crate::status::version_text((major, minor, patch)),
+            bytes = new.image.size(), rssi = ?self.rssi, "sending new firmware, as asked on the web page"
+        );
+        let began = clock::now();
+        let mut said = 0;
+        let show = |p: Progress| {
+            status.update_progress(mac, p);
+            if p.percent() >= said + 10 {
+                said = p.percent();
+                info!(light = %label, percent = said, resends = p.resends, "sending firmware");
+            }
+        };
+        let sent = match &mut self.notify {
+            Some(replies) => {
+                let mut link = Link { peripheral: self.p, write: &self.chars.write, gap: FRAGMENT_GAP };
+                // Not right behind the last thing it was sent.
+                tokio::time::sleep(pace::MIN_GAP).await;
+                match firmware::block_kind(&mut link, replies).await {
+                    Ok(kind) => firmware::transfer(&mut link, replies, &new.image, kind, show).await,
+                    Err(e) => Err(e),
+                }
+            }
+            None => Err(anyhow::anyhow!("it gives no status replies, and an update is steered by them")),
+        };
+        let secs = clock::now().saturating_duration_since(began).as_secs();
+        match &sent {
+            Ok(()) => info!(light = %label, secs, "the light has all of its new firmware and is installing it"),
+            Err(e) => warn!(light = %label, secs, error = %one_line(e), "the update did not go through; the light keeps its old firmware"),
+        }
+        let why = sent.as_ref().err().map(one_line);
+        status.update_ends(mac, why.as_deref().map_or(Ok(()), Err), clock::now());
+        if sent.is_ok() {
+            tokio::time::sleep(INSTALLS).await;
+        }
+        sent
     }
 
     async fn write(&mut self, frame: &[u8], gap: Duration) -> Result<()> {
@@ -885,6 +953,10 @@ impl<'a> Session<'a> {
         let mut frames = vec![queries::battery(mac), queries::temperature(mac)];
         if full {
             frames.extend([queries::version(mac), queries::state(mac)]);
+            // These only answer without an address.
+            if self.actor.cfg.cmd_type == 1 {
+                frames.push(queries::version_direct());
+            }
         }
         for frame in &frames {
             if let Err(e) = self.write(frame, QUERY_SPACING).await {
@@ -1098,7 +1170,7 @@ fn report(status: &Status, mac: &str, reply: &Reply) {
         Reply::Battery { percent } => status.battery(mac, percent),
         Reply::ExternalPower { .. } => status.external_power(mac),
         Reply::Temperature { celsius } => status.temperature(mac, celsius),
-        Reply::Version { major, minor, patch, .. } => status.firmware(mac, (major, minor, patch)),
+        Reply::Version { major, minor, patch, .. } => status.firmware(mac, (major, minor, patch), clock::now()),
         Reply::Power { .. } | Reply::State { .. } => {}
     }
 }

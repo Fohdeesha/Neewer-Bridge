@@ -5,6 +5,22 @@ Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic
 Versioning](https://semver.org/). Each section here is also that release's
 notes on GitHub.
 
+## [1.13.0] - 2026-12-30
+
+### Added
+
+- Update a light's firmware from the web page: open the light, choose the file, hold `update`.
+- Heads up: anyone who can open the page can do that too. Set a password under `[web]` if that bothers you.
+- Firmware files are checked by the light's name inside them, so one for another hardware version is refused too.
+- The page shows the firmware version of the TL21C.
+- The Debian package stops Realtek RTL8761B dongles (TP-Link UB500 and others) from changing channels every 3 seconds. That kept dropping lights with a weak signal.
+- Heads up: plug the dongle in again or reboot once after installing, or that does nothing yet.
+
+### Changed
+
+- `ota` copes much better with a weak signal.
+- Heads up: `ota --chunk-delay-ms` now goes from 0 to 100, and starts at 30.
+
 ## [1.12.0] - 2026-12-24
 
 ### Added

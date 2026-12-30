@@ -507,6 +507,18 @@ pub struct Recovery {
     carry_out: StepFn,
     /// Whether the steps exist on this platform.
     supported: bool,
+    /// Outstanding [`Truce`]s.
+    truces: Arc<AtomicUsize>,
+}
+
+/// See [`Recovery::truce`].
+#[derive(Debug)]
+pub struct Truce(Arc<AtomicUsize>);
+
+impl Drop for Truce {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Recovery {
@@ -525,7 +537,16 @@ impl Recovery {
             links,
             carry_out: Arc::new(|step, adapter, held| Box::pin(platform::carry_out(step, adapter, held))),
             supported: cfg!(target_os = "linux"),
+            truces: Arc::default(),
         }
+    }
+
+    /// No automatic reset until the guard is dropped: a light is being sent new
+    /// firmware, and would have to start over. A controller that has really died
+    /// ends that within seconds, and with it the truce.
+    pub fn truce(&self) -> Truce {
+        self.truces.fetch_add(1, Ordering::SeqCst);
+        Truce(self.truces.clone())
     }
 
     /// For tests: `answer` stands in for the platform.
@@ -598,6 +619,9 @@ impl Recovery {
 
     fn plan(&self, request: Request<'_>) -> Plan {
         let now = clock::now();
+        if self.truces.load(Ordering::SeqCst) > 0 {
+            return Plan::Wait(ASK_WITHIN);
+        }
         plan(self.mode, &self.history.recent(), request, self.dark_for(now) >= DARK_AFTER, now)
     }
 
@@ -1355,6 +1379,24 @@ mod tests {
         let (a, b) = tokio::join!(ask(r.gate.clone(), stale.clone()), ask(r.gate.clone(), stale.clone()));
         assert_eq!((a, b), (Outcome::Cleared(Step::CycleAdapter), Outcome::AlreadyClear));
         assert_eq!(r.ran(), [Step::CycleAdapter]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_reset_while_a_light_gets_new_firmware() {
+        let r = rig(RecoveryMode::Auto);
+        let (one, other) = (r.gate.truce(), r.gate.truce());
+        for problem in [Problem::StaleRecord, Problem::ControllerDeaf, Problem::ControllerStalled] {
+            let outcome = r.gate.recover(about(problem), |_| async { true }).await;
+            assert_eq!(outcome, Outcome::NotDue(ASK_WITHIN), "{problem:?}");
+        }
+        let blind = r.gate.recover_blind(about(Problem::LightUnreachable)).await;
+        assert_eq!(blind, StepOutcome::NotDue(ASK_WITHIN));
+        drop(one);
+        assert_eq!(r.gate.recover(about(Problem::ControllerDeaf), |_| async { true }).await, Outcome::NotDue(ASK_WITHIN));
+        assert_eq!(r.ran(), []);
+        drop(other);
+        r.gate.recover(about(Problem::ControllerDeaf), |_| async { true }).await;
+        assert!(!r.ran().is_empty(), "and then it is due as ever");
     }
 
     #[tokio::test(start_paused = true)]

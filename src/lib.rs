@@ -14,6 +14,7 @@ pub mod control;
 pub mod controller;
 pub mod desired;
 pub mod driver;
+pub mod firmware;
 pub mod hci;
 pub mod light;
 pub mod links;

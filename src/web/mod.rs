@@ -1,5 +1,5 @@
 //! The web page: the lights, their links, and the few things that need a
-//! person (add, edit, remove, blink, reconnect, reset). It never drives a
+//! person (add, edit, remove, blink, reconnect, update, reset). It never drives a
 //! light; that is what DMX is for.
 //!
 //! A small HTTP/1.1 server (`hyper`) on its own port, `[web]` in the config.
@@ -46,6 +46,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{self, LightEdit};
+use crate::firmware;
 use crate::models::Shape;
 use crate::profile::Profile;
 use crate::status::Status;
@@ -55,6 +56,10 @@ use auth::{Auth, Login};
 const MARK: &str = "x-neewer-bridge";
 /// The most a request body may hold; the page's own are under 300 bytes.
 const MAX_BODY: usize = 16 * 1024;
+/// The most the line in front of an uploaded file may hold.
+const MAX_UPLOAD_HEAD: usize = 2 * 1024;
+/// Files taken in at once: they are held in memory.
+const MAX_UPLOADS: usize = 2;
 /// How long a client may take to send a request's head, or its body.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client may leave what it is sent unread.
@@ -125,6 +130,45 @@ pub struct NewLight {
     pub profile: String,
 }
 
+/// The line in front of an uploaded file: JSON, then a line feed, then the file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadHead {
+    mac: String,
+    file: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    start: bool,
+}
+
+/// Firmware for a light, as uploaded.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub mac: String,
+    /// What the file is called: that says which model and version it is.
+    pub file: String,
+    /// The version somebody typed in, or nothing.
+    pub version: String,
+    pub bytes: Vec<u8>,
+    /// Send it to the light, rather than only look at it.
+    pub start: bool,
+}
+
+/// What can be said about an uploaded file that a light may get.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Checked {
+    /// The version, if it says so in its name or somebody typed it in.
+    pub version: Option<String>,
+    /// The version the light runs, if it says so.
+    pub runs: Option<String>,
+    pub size: usize,
+    /// This very light's name stands in it. Otherwise nobody can tell.
+    pub sure: bool,
+    /// About how long sending it takes.
+    pub minutes: usize,
+}
+
 /// What to change about a light; what is left out stays as it is.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +195,9 @@ pub trait Actions: Send + Sync + 'static {
     fn add(&self, light: NewLight) -> BoxFuture<'_, Done>;
     fn edit<'a>(&'a self, mac: &'a str, edit: LightEdit) -> BoxFuture<'a, Done>;
     fn remove<'a>(&'a self, mac: &'a str) -> BoxFuture<'a, Done>;
+    /// Look at firmware for a configured light and, if asked to, send it. Answers
+    /// when the light has begun to take it; the [`Status`] has the rest.
+    fn update(&self, upload: Upload) -> BoxFuture<'_, Done<Checked>>;
     /// Read the config again and start over with it.
     fn restart(&self) -> BoxFuture<'_, Done>;
     /// Whether this system lets the bridge reset its Bluetooth at all.
@@ -165,6 +212,7 @@ pub struct App {
     actions: Arc<dyn Actions>,
     auth: Auth,
     feeds: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
     /// The last status told, and when. Shared by everyone who asks: making one
     /// costs enough for a flood of questions to hold up the lights.
     told: Mutex<Option<(Instant, Arc<Told>)>>,
@@ -184,6 +232,7 @@ impl App {
             actions,
             auth: Auth::default(),
             feeds: Arc::new(Semaphore::new(MAX_FEEDS)),
+            uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
             told: Mutex::default(),
         })
     }
@@ -533,8 +582,16 @@ async fn respond(app: &Arc<App>, req: Request<Incoming>, from: IpAddr) -> Reply 
     if path != "/api/login" && !allowed {
         return refuse(StatusCode::UNAUTHORIZED, "password needed");
     }
-    let body = match tokio::time::timeout(REQUEST_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
+    let upload = path == "/api/firmware";
+    // Kept until the answer is out, and the file with it.
+    let _room = match upload.then(|| app.uploads.clone().try_acquire_owned()).transpose() {
+        Ok(room) => room,
+        Err(_) => return refuse(StatusCode::CONFLICT, "somebody else is uploading a file right now"),
+    };
+    let most = if upload { MAX_UPLOAD_HEAD + firmware::MAX_SIZE } else { MAX_BODY };
+    let body = match tokio::time::timeout(REQUEST_TIMEOUT, Limited::new(req.into_body(), most).collect()).await {
         Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(_)) if upload => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "that file is too big for firmware"),
         Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request could not be read"),
         Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the request took too long to arrive"),
     };
@@ -564,6 +621,14 @@ struct Password {
 
 fn parsed<'a, T: Deserialize<'a>>(body: &'a [u8]) -> std::result::Result<T, Reply> {
     serde_json::from_slice(body).map_err(|e| refuse(StatusCode::BAD_REQUEST, &format!("bad request: {e}")))
+}
+
+/// Take an uploaded file apart from the line in front of it.
+fn uploaded(body: &[u8]) -> std::result::Result<Upload, Reply> {
+    let bad = |why: &str| refuse(StatusCode::BAD_REQUEST, &format!("bad request: {why}"));
+    let end = body.iter().take(MAX_UPLOAD_HEAD).position(|&b| b == b'\n').ok_or_else(|| bad("no file in it"))?;
+    let head: UploadHead = parsed(&body[..end])?;
+    Ok(Upload { mac: head.mac, file: head.file, version: head.version, bytes: body[end + 1..].to_vec(), start: head.start })
 }
 
 async fn act(app: &Arc<App>, path: &str, body: &[u8], cookie: &str, from: IpAddr) -> Reply {
@@ -605,6 +670,13 @@ async fn act(app: &Arc<App>, path: &str, body: &[u8], cookie: &str, from: IpAddr
             let edit = LightEdit { name: l.name, universe: l.universe, address: l.address, profile: l.profile };
             done(a.edit(&l.mac, edit).await)
         }
+        "/api/firmware" => match uploaded(body) {
+            Ok(up) => match a.update(up).await {
+                Ok(checked) => json(&checked),
+                Err(e) => e.answer(),
+            },
+            Err(r) => r,
+        },
         "/api/remove" => done(a.remove(&take!(Which).mac).await),
         "/api/restart" => done(a.restart().await),
         "/api/reset-bluetooth" => done(a.reset_bluetooth().await),

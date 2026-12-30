@@ -2,8 +2,8 @@
 //!
 //! The two commands with real machinery behind them live in their own modules:
 //! [`probe`] (`test`, its probes and the `--set` spec language) and [`ota`] (the
-//! firmware flasher, with [`image_name`] for what a file's name says). What stays
-//! here reads or writes config, or shovels ArtNet.
+//! firmware flasher, around `crate::firmware`). What stays here reads or writes
+//! config, or shovels ArtNet.
 
 use anyhow::{bail, Context, Result};
 use btleplug::platform::Peripheral;
@@ -21,7 +21,6 @@ use crate::models::Catalog;
 use crate::profile::Profile;
 
 mod held;
-mod image_name;
 mod ota;
 mod probe;
 
@@ -31,7 +30,6 @@ pub use probe::{test, TestProbes};
 // `ota` is a module here and a function in the re-export; they occupy different
 // namespaces, so `commands::ota(..)` keeps meaning the command it always did.
 pub use held::let_go;
-pub use image_name::{parse_version_triplet, version_from_filename};
 pub use ota::{interrupted, ota};
 
 /// Minimal JSON string escaping (quotes + backslashes) for `scan --json`.

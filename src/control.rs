@@ -22,13 +22,14 @@ use tracing::{debug, info, warn};
 use crate::ble;
 use crate::config::{self, normalize_mac, Config, LightCfg, LightEdit};
 use crate::driver::Driver;
+use crate::firmware::{self, name::ModelCheck, Image};
 use crate::logging::one_line;
 use crate::models::{Catalog, Shape};
 use crate::profile::Profile;
 use crate::recovery::{ManualReset, Recovery};
 use crate::scan::{ScanCoordinator, SearchGuard};
-use crate::status::{ago, Status, Tone};
-use crate::web::{Actions, Done, Nearby, NewLight, Refusal};
+use crate::status::{ago, version_text, Status, Tone};
+use crate::web::{Actions, Checked, Done, Nearby, NewLight, Refusal, Upload};
 
 /// Something for one light's own task to do.
 #[derive(Debug)]
@@ -37,6 +38,19 @@ pub enum LightCmd {
     Blink(oneshot::Sender<Result<()>>),
     /// Drop the link and connect again; or stop waiting, and try now.
     Reconnect,
+    /// Send it new firmware.
+    Update(Box<NewFirmware>),
+}
+
+/// An image on its way to a light's task.
+#[derive(Debug)]
+pub struct NewFirmware {
+    pub image: Image,
+    /// The file it came in, to show.
+    pub file: String,
+    /// Told when the light's task has taken it up. How it goes from there on is in
+    /// the [`Status`].
+    pub taken: oneshot::Sender<()>,
 }
 
 /// Where a light's task finds what it is to do. Holds one thing at a time.
@@ -102,6 +116,18 @@ pub struct Order {
 const BLINK_LIMIT: Duration = Duration::from_secs(20);
 /// The same for a light that has to be connected to first.
 const BLINK_NEARBY_LIMIT: Duration = Duration::from_secs(60);
+/// How long a light's task may take to get to an update: it may be in the middle
+/// of a probe.
+const UPDATE_LIMIT: Duration = Duration::from_secs(20);
+/// A light has to have held its link for this long to be sent firmware.
+const STEADY: Duration = Duration::from_secs(20);
+/// Roughly how many bytes of firmware a light takes in a second, for the estimate
+/// before it starts.
+const BYTES_PER_SEC: usize = 330;
+/// The same for one with a poor signal, that loses every fifth block (a TL21C at
+/// -72 to -84 dBm took 7 to 8 minutes over 54 KB).
+const BYTES_PER_SEC_AFAR: usize = 115;
+const AFAR_DBM: i16 = -68;
 /// How often the lights in range are looked over while somebody wants to know.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// The page asks every 2 s; after this long without, nobody is looking.
@@ -221,6 +247,7 @@ impl Control {
     {
         let path = self.path()?.clone();
         let _editing = self.editing.lock().await;
+        self.not_updating()?;
         // File access, and the flush to disk can take its time.
         let cfg = tokio::task::spawn_blocking(move || change(path))
             .await
@@ -233,6 +260,46 @@ impl Control {
         self.status.event(Tone::Plain, "bridge", "config", &why, Instant::now());
         self.leave(Order { cfg, why });
         Ok(())
+    }
+
+    /// Refuse what would cut off a firmware update.
+    fn not_updating(&self) -> Done {
+        match self.status.updating() {
+            Some(label) => Err(Refusal::Busy(format!("wait until {label} has its new firmware"))),
+            None => Ok(()),
+        }
+    }
+
+    async fn update(&self, up: Upload) -> Done<Checked> {
+        let (mac, file, start) = (normalize_mac(&up.mac), up.file.clone(), up.start);
+        let (checked, image) = look_over(&self.status, up)?;
+        if !start {
+            return Ok(checked);
+        }
+        if checked.version.is_none() {
+            return Err(Refusal::Invalid("say which version it is".into()));
+        }
+        // Held until the light's task has it, so no change to the config can come
+        // in between and take the bridge down under it.
+        let Ok(_editing) = self.editing.try_lock() else {
+            return Err(Refusal::Busy("the config is being changed right now".into()));
+        };
+        self.not_updating()?;
+        let label = self.label(&mac);
+        match self.status.connected_for(&mac, Instant::now()) {
+            None => return Err(Refusal::Busy(format!("{label} is not connected"))),
+            Some(held) if held < STEADY => {
+                return Err(Refusal::Busy(format!("{label} has only just connected, try again in a moment")));
+            }
+            Some(_) => {}
+        }
+        let (taken, rx) = oneshot::channel();
+        self.tell(&mac, LightCmd::Update(Box::new(NewFirmware { image, file, taken })))?;
+        match tokio::time::timeout(UPDATE_LIMIT, rx).await {
+            Ok(Ok(())) => Ok(checked),
+            Ok(Err(_)) => Err(Refusal::Failed(format!("{label} dropped its link"))),
+            Err(_) => Err(Refusal::Failed(format!("{label} is not answering"))),
+        }
     }
 
     /// Hand a light's task something to do.
@@ -250,6 +317,7 @@ impl Control {
     }
 
     async fn blink_ours(&self, mac: &str) -> Done {
+        self.not_updating()?;
         if !self.status.is_connected(mac) {
             return Err(Refusal::Busy(format!("{} is not connected", self.label(mac))));
         }
@@ -266,6 +334,7 @@ impl Control {
 
     async fn blink_theirs(&self, mac: &str) -> Done {
         let mac = checked_mac(mac)?;
+        self.not_updating()?;
         if self.status.label(&mac).is_some() {
             return Err(Refusal::Invalid("it is one of the bridge's own lights now".into()));
         }
@@ -343,6 +412,7 @@ impl Control {
     }
 
     async fn reset(&self) -> Done {
+        self.not_updating()?;
         let handle = self.handle()?;
         match handle.recovery.reset_now("the web page").await {
             ManualReset::Ran => Ok(()),
@@ -354,6 +424,38 @@ impl Control {
             ManualReset::Unsupported => Err(Refusal::Failed("this system does not let the bridge reset it".into())),
         }
     }
+}
+
+/// What can be said about a file before a light gets it.
+pub(crate) fn look_over(status: &Status, up: Upload) -> Done<(Checked, Image)> {
+    let mac = checked_mac(&up.mac)?;
+    let (ble_name, runs, signal) =
+        status.identity(&mac).ok_or_else(|| Refusal::Unknown(format!("{mac} is not in the config")))?;
+    let asked = up.version.trim();
+    let version = if asked.is_empty() {
+        firmware::name::version_from_filename(&up.file)
+    } else {
+        let parsed = firmware::name::parse_version_triplet(asked);
+        Some(parsed.map_err(|_| Refusal::Invalid("a version looks like 1.2.3".into()))?)
+    };
+    let named = up.file.rsplit_once('.').map_or(up.file.as_str(), |(stem, _)| stem);
+    let image =
+        Image::new(up.bytes, version.unwrap_or_default(), named).map_err(|e| Refusal::Invalid(one_line(&e)))?;
+    let sure = match firmware::name::check_model(image.names(), &up.file, &ble_name) {
+        ModelCheck::Same { .. } => true,
+        ModelCheck::Unknown { .. } => false,
+        ModelCheck::Different { image, light } => {
+            return Err(Refusal::Invalid(format!("that file is for the {image}, this light is a {light}")));
+        }
+    };
+    let checked = Checked {
+        version: version.map(|[a, b, c]| version_text((a, b, c))),
+        runs: runs.map(version_text),
+        size: image.size(),
+        sure,
+        minutes: image.size().div_ceil(60 * if signal.is_some_and(|dbm| dbm < AFAR_DBM) { BYTES_PER_SEC_AFAR } else { BYTES_PER_SEC }),
+    };
+    Ok((checked, image))
 }
 
 fn checked_mac(mac: &str) -> Done<String> {
@@ -442,6 +544,7 @@ impl Actions for Control {
 
     fn reconnect<'a>(&'a self, mac: &'a str) -> BoxFuture<'a, Done> {
         Box::pin(async move {
+            self.not_updating()?;
             self.tell(mac, LightCmd::Reconnect)?;
             info!(light = %self.label(mac), "reconnecting, as asked on the web page");
             Ok(())
@@ -490,6 +593,10 @@ impl Actions for Control {
             let why = format!("{} removed", self.label(&mac));
             self.change(why, move |path| config::remove_light(&path, &mac)).await
         })
+    }
+
+    fn update(&self, upload: Upload) -> BoxFuture<'_, Done<Checked>> {
+        Box::pin(self.update(upload))
     }
 
     fn restart(&self) -> BoxFuture<'_, Done> {
@@ -640,6 +747,84 @@ mod tests {
         assert!(order(c).await.is_none());
         let homeless = Control::new(None, Arc::new(Status::default()), config::Web::default());
         assert!(matches!(homeless.restart().await, Err(Refusal::Failed(_))));
+    }
+
+    fn upload(file: &str, inside: &[u8], start: bool) -> Upload {
+        let mut bytes = firmware::tests::program(24_100);
+        bytes[9000..9000 + inside.len()].copy_from_slice(inside);
+        Upload { mac: A.to_lowercase(), file: file.into(), version: String::new(), bytes, start }
+    }
+
+    #[tokio::test]
+    async fn firmware_is_looked_at_before_a_light_gets_it() {
+        let r = rig("firmware");
+        let c = &r.control;
+        r.control.status.found(A, "NEEWER-TL21C", Instant::now());
+        r.control.status.firmware(A, (0, 1, 3), Instant::now());
+        const OWN: &[u8] = b"AT+NAMENEEWER-TL21C\r\n";
+        let good = Checked { version: Some("0.1.4".into()), runs: Some("0.1.3".into()), size: 24_100, sure: true, minutes: 2 };
+        assert_eq!(c.update(upload("TL21C_V0.1.4.bin", OWN, false)).await, Ok(good.clone()));
+        // From afar it takes longer.
+        c.status.connected(A, Some(-80), Instant::now());
+        assert_eq!(c.update(upload("TL21C_V0.1.4.bin", OWN, false)).await.unwrap().minutes, 4);
+        c.status.connected(A, Some(-50), Instant::now());
+        // Nothing says so but the name of the file.
+        let unmarked = c.update(upload("TL21C_V0.1.4.bin", b"", false)).await;
+        assert_eq!(unmarked, Ok(Checked { sure: false, ..good.clone() }));
+        // The version somebody typed goes before the one in the name.
+        let typed = Upload { version: " 1.2.3 ".into(), ..upload("TL21C_V0.1.4.bin", OWN, false) };
+        assert_eq!(c.update(typed).await.unwrap().version.as_deref(), Some("1.2.3"));
+        assert_eq!(c.update(upload("app.bin", OWN, false)).await, Ok(Checked { version: None, ..good }));
+
+        let no = |r: Done<Checked>| match r.unwrap_err() {
+            Refusal::Invalid(why) => why,
+            other => panic!("{other:?}"),
+        };
+        for start in [false, true] {
+            let other = c.update(upload("TL21C_V0.1.4.bin", b"NW-20240047&\0", start)).await;
+            assert_eq!(no(other), "that file is for the TL120C (NW-20240047), this light is a TL21C");
+            let short = Upload { bytes: vec![0; 40], ..upload("TL21C_V0.1.4.bin", OWN, start) };
+            assert!(no(c.update(short).await).contains("no firmware"));
+            let typed = Upload { version: "new".into(), ..upload("TL21C_V0.1.4.bin", OWN, start) };
+            assert_eq!(no(c.update(typed).await), "a version looks like 1.2.3");
+        }
+        assert_eq!(no(c.update(upload("app.bin", OWN, true)).await), "say which version it is");
+        let stranger = Upload { mac: B.into(), ..upload("TL21C_V0.1.4.bin", OWN, false) };
+        assert!(matches!(c.update(stranger).await, Err(Refusal::Unknown(_))));
+    }
+
+    #[tokio::test]
+    async fn an_update_wants_a_steady_link_and_no_company() {
+        let r = rig("updating");
+        let (c, status) = (&r.control, r.control.status.clone());
+        let now = Instant::now();
+        let start = || c.update(upload("TL21C_V0.1.4.bin", b"NEEWER-TL21C\0", true));
+        let busy = |r: Done<Checked>| match r.unwrap_err() {
+            Refusal::Busy(why) => why,
+            other => panic!("{other:?}"),
+        };
+        status.found(A, "NEEWER-TL21C", now);
+        assert_eq!(busy(start().await), "Desk is not connected");
+        status.connected(A, None, now);
+        assert_eq!(busy(start().await), "Desk has only just connected, try again in a moment");
+
+        // While a light is being sent its firmware, nothing gets in its way.
+        status.update_begins(A, "x.bin", (0, 1, 4), 1000, now);
+        let wait = "wait until Desk has its new firmware";
+        assert_eq!(busy(start().await), wait);
+        let refused = |r: Done| assert_eq!(r, Err(Refusal::Busy(wait.into())));
+        refused(c.add(new_light(B, 6)).await);
+        refused(c.edit(A, LightEdit { name: Some("Key".into()), ..LightEdit::default() }).await);
+        refused(c.remove(A).await);
+        refused(c.restart().await);
+        refused(c.reconnect(A).await);
+        refused(c.reset_bluetooth().await);
+        refused(c.blink(A).await);
+        assert_eq!(std::fs::read_to_string(&r.path).unwrap(), CONFIG);
+        assert!(order(c).await.is_none());
+        // It is over, one way or the other.
+        status.update_ends(A, Err("x"), now);
+        c.restart().await.unwrap();
     }
 
     #[tokio::test]

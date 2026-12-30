@@ -31,6 +31,13 @@ pub fn version(mac: [u8; 6]) -> Vec<u8> {
     with_checksum(f)
 }
 
+/// The same question without an address (`78 80 00 F8`) → reply `0x00`. For the
+/// lights that take their commands that way (`cmd_type` 1: TL21C, TL97C), which
+/// ignore the one above.
+pub fn version_direct() -> Vec<u8> {
+    with_checksum(vec![PREFIX, 0x80, 0x00])
+}
+
 /// Temperature + fan-mode query (`0xB3`) → reply `0x12`.
 pub fn temperature(mac: [u8; 6]) -> Vec<u8> {
     let mut f = vec![PREFIX, 0xB3, 0x06];
@@ -71,6 +78,11 @@ mod tests {
     #[test]
     fn version_frame() {
         assert_mac_frame(&version(MAC), 0x9E, 0x06, &[]);
+    }
+
+    #[test]
+    fn version_without_an_address() {
+        assert_eq!(version_direct(), [0x78, 0x80, 0x00, 0xF8]);
     }
 
     #[test]

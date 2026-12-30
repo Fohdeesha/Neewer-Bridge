@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::config::{normalize_mac, LightCfg};
 use crate::desired::Desired;
+use crate::firmware::Progress;
 use crate::hci::Heard;
 use crate::models::{Catalog, Shape};
 use crate::profile::Profile;
@@ -58,6 +59,13 @@ const SIGNAL_EVERY: Duration = Duration::from_secs(300);
 /// Different Art-Net senders remembered.
 const SENDERS: usize = 8;
 
+/// How long after an update has gone through its light is still said to be
+/// restarting. Some stay off until somebody switches them on.
+const RESTARTING_FOR: Duration = Duration::from_secs(120);
+
+/// Major, minor, patch.
+pub type Version = (u8, u8, u8);
+
 /// How an event reads in the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,6 +90,8 @@ pub enum LightWord {
     Stuck,
     /// The bridge has no Bluetooth to look for it with.
     NoBluetooth,
+    /// It is being sent new firmware, or restarting with it.
+    Updating,
 }
 
 /// What the bridge as a whole is doing.
@@ -95,6 +105,52 @@ pub enum Phase {
     Failed(String),
     /// No Bluetooth adapter to run on.
     NoAdapter,
+}
+
+/// The last firmware update of a light, while the process runs.
+#[derive(Debug, Clone)]
+struct Update {
+    file: String,
+    from: Option<Version>,
+    to: Version,
+    began: Instant,
+    /// Since when it is at this stage.
+    since: Instant,
+    stage: Stage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    Sending(Progress),
+    /// It has all of it, and is installing it and starting again.
+    Restarting,
+    /// It is back.
+    Done,
+    /// It is on its old firmware, and why.
+    Failed(String),
+}
+
+impl Update {
+    fn is_sending(&self) -> bool {
+        matches!(self.stage, Stage::Sending(_))
+    }
+
+    fn at(&mut self, stage: Stage, now: Instant) {
+        self.stage = stage;
+        self.since = now;
+    }
+
+    /// Seconds left, once there is enough to go by. Pure.
+    fn left(&self, now: Instant) -> Option<u64> {
+        let Stage::Sending(p) = &self.stage else { return None };
+        let took = now.saturating_duration_since(self.began).as_secs_f64();
+        (p.sent * 50 >= p.size && took >= 5.0).then(|| (took * (p.size - p.sent) as f64 / p.sent as f64).ceil() as u64)
+    }
+}
+
+/// `0.1.4`
+pub fn version_text((major, minor, patch): Version) -> String {
+    format!("{major}.{minor}.{patch}")
 }
 
 /// Which light, as the config has it.
@@ -245,7 +301,8 @@ struct Light {
     battery: Option<u8>,
     external_power: bool,
     temperature: Option<i16>,
-    firmware: Option<(u8, u8, u8)>,
+    firmware: Option<Version>,
+    update: Option<Update>,
     /// The last state written to it in this session.
     sent: Option<LightState>,
     /// What it should be showing, and the DMX values that came from.
@@ -274,6 +331,7 @@ impl Light {
             external_power: false,
             temperature: None,
             firmware: None,
+            update: None,
             sent: None,
             desired: None,
             dmx: Vec::new(),
@@ -318,6 +376,11 @@ impl Light {
         }
         if self.parked {
             return LightWord::Stuck;
+        }
+        if self.update.as_ref().is_some_and(|u| {
+            u.is_sending() || (u.stage == Stage::Restarting && now.saturating_duration_since(u.since) < RESTARTING_FOR)
+        }) {
+            return LightWord::Updating;
         }
         if self.flapping(now) {
             return LightWord::Dropping;
@@ -524,6 +587,9 @@ impl Status {
                 l.set_connected(false, now);
                 l.parked = false;
                 l.sent = None;
+                if let Some(u) = l.update.as_mut().filter(|u| u.is_sending()) {
+                    u.at(Stage::Failed("the bridge was restarted".into()), now);
+                }
             }
             match phase {
                 Phase::Running => {
@@ -615,6 +681,9 @@ impl Status {
             l.parked = false;
             l.seen = Some(now);
             l.sent = None;
+            if let Some(u) = l.update.as_mut().filter(|u| u.stage == Stage::Restarting) {
+                u.at(Stage::Done, now);
+            }
             // Until its link has been measured, what it was last heard at.
             l.signal = None;
             if let Some(dbm) = signal.or(heard.map(|(_, dbm)| dbm)) {
@@ -741,8 +810,77 @@ impl Status {
         self.light(mac, |l, _| l.temperature = Some(celsius));
     }
 
-    pub fn firmware(&self, mac: &str, version: (u8, u8, u8)) {
-        self.light(mac, |l, _| l.firmware = Some(version));
+    pub fn firmware(&self, mac: &str, version: Version, now: Instant) {
+        let mut said = None;
+        self.light(mac, |l, _| {
+            l.firmware = Some(version);
+            // The first word after an update says whether it took.
+            let Some(u) = l.update.as_mut().filter(|u| u.stage == Stage::Done && u.to != version) else { return };
+            let why = format!("it still runs {}", version_text(version));
+            u.at(Stage::Failed(why.clone()), now);
+            said = Some((l.info.label.clone(), why));
+        });
+        if let Some((label, why)) = said {
+            self.event(Tone::Bad, &label, "update", &format!("update failed: {why}"), now);
+        }
+    }
+
+    /// The light is about to be sent new firmware.
+    pub fn update_begins(&self, mac: &str, file: &str, to: Version, size: usize, now: Instant) {
+        let mut label = None;
+        self.light(mac, |l, _| {
+            let stage = Stage::Sending(Progress { sent: 0, size, resends: 0 });
+            l.update = Some(Update { file: file.to_string(), from: l.firmware, to, began: now, since: now, stage });
+            label = Some(l.info.label.clone());
+        });
+        if let Some(label) = label {
+            self.event(Tone::Plain, &label, "update", &format!("sending firmware {}", version_text(to)), now);
+        }
+    }
+
+    pub fn update_progress(&self, mac: &str, progress: Progress) {
+        self.light(mac, |l, _| {
+            if let Some(u) = l.update.as_mut().filter(|u| u.is_sending()) {
+                u.stage = Stage::Sending(progress);
+            }
+        });
+    }
+
+    /// The light has all of it (`Ok`), or keeps its old firmware (why).
+    pub fn update_ends(&self, mac: &str, how: Result<(), &str>, now: Instant) {
+        let mut said = None;
+        self.light(mac, |l, _| {
+            let Some(u) = l.update.as_mut().filter(|u| u.is_sending()) else { return };
+            let (tone, text) = match how {
+                Ok(()) => (Tone::Plain, format!("firmware {} sent, restarting", version_text(u.to))),
+                Err(why) => (Tone::Bad, format!("update failed: {why}")),
+            };
+            u.at(how.map_or_else(|why| Stage::Failed(why.to_string()), |()| Stage::Restarting), now);
+            said = Some((l.info.label.clone(), tone, text));
+        });
+        if let Some((label, tone, text)) = said {
+            self.event(tone, &label, "update", &text, now);
+        }
+    }
+
+    /// The light that is being sent new firmware right now, if one is.
+    pub fn updating(&self) -> Option<String> {
+        let inner = self.lock();
+        inner.lights.iter().find(|l| l.update.as_ref().is_some_and(Update::is_sending)).map(|l| l.info.label.clone())
+    }
+
+    /// What the light advertises, the firmware it says it runs, and its signal.
+    pub fn identity(&self, mac: &str) -> Option<(String, Option<Version>, Option<i16>)> {
+        let mut is = None;
+        self.light(mac, |l, _| is = Some((l.ble_name.clone(), l.firmware, l.signal)));
+        is
+    }
+
+    /// How long this light has been connected.
+    pub fn connected_for(&self, mac: &str, now: Instant) -> Option<Duration> {
+        let mut held = None;
+        self.light(mac, |l, _| held = l.since.filter(|_| l.connected).map(|t| now.saturating_duration_since(t)));
+        held
     }
 
     /// Art-Net for a universe a light is on arrived from `from`.
@@ -894,7 +1032,29 @@ impl Status {
                 battery: l.battery.filter(|_| !l.external_power),
                 external_power: l.external_power,
                 temperature: l.temperature.filter(|_| l.connected),
-                firmware: l.firmware.map(|(a, b, c)| format!("{a}.{b}.{c}")),
+                firmware: l.firmware.map(version_text),
+                update: l.update.as_ref().map(|u| UpdateView {
+                    file: u.file.clone(),
+                    from: u.from.map(version_text),
+                    to: version_text(u.to),
+                    stage: match u.stage {
+                        Stage::Sending(_) => "sending",
+                        Stage::Restarting => "restarting",
+                        Stage::Done => "done",
+                        Stage::Failed(_) => "failed",
+                    },
+                    percent: match &u.stage {
+                        Stage::Sending(p) => p.percent(),
+                        Stage::Failed(_) => 0,
+                        _ => 100,
+                    },
+                    left: u.left(now),
+                    why: match &u.stage {
+                        Stage::Failed(why) => Some(why.clone()),
+                        _ => None,
+                    },
+                    at: clock.at(u.since),
+                }),
                 white: (l.info.cct.0 as u16 * 100, l.info.cct.1 as u16 * 100),
                 color: state.as_ref().map(ColorView::of),
                 // The same state on the wire as wanted: it is on the light.
@@ -1062,10 +1222,28 @@ pub struct LightView {
     pub external_power: bool,
     pub temperature: Option<i16>,
     pub firmware: Option<String>,
+    pub update: Option<UpdateView>,
     pub white: (u16, u16),
     pub color: Option<ColorView>,
     pub delivered: bool,
     pub dmx: Vec<u8>,
+}
+
+/// A light's last firmware update.
+#[derive(Debug, Serialize)]
+pub struct UpdateView {
+    pub file: String,
+    pub from: Option<String>,
+    pub to: String,
+    /// `sending`, `restarting`, `done` or `failed`.
+    pub stage: &'static str,
+    pub percent: u8,
+    /// Seconds until it has all of it.
+    pub left: Option<u64>,
+    /// Why it failed.
+    pub why: Option<String>,
+    /// When it got to this stage.
+    pub at: u64,
 }
 
 /// A light's state the way the page shows it.
@@ -1286,6 +1464,70 @@ mod tests {
 
     fn texts(s: &Snapshot) -> Vec<String> {
         s.log.iter().map(|e| format!("{} {} x{}", e.subject, e.text, e.count)).collect()
+    }
+
+    #[test]
+    fn an_update_is_followed_until_the_light_says_what_it_runs() {
+        let t0 = Instant::now();
+        let st = running(t0);
+        let update = |now| view(&st, now).lights[0].update.as_ref().map(|u| (u.stage, u.percent, u.left, u.why.clone()));
+        let word = |now| view(&st, now).lights[0].word;
+        st.connected(A, Some(-50), t0);
+        st.firmware(A, (0, 1, 3), t0);
+        assert_eq!((update(t0), st.updating()), (None, None));
+        assert_eq!(st.connected_for(A, t0 + secs(30)), Some(secs(30)));
+        assert_eq!(st.connected_for(B, t0 + secs(30)), None);
+
+        st.update_begins(A, "TL21C_V0.1.4.bin", (0, 1, 4), 1000, t0 + secs(100));
+        assert_eq!(update(t0 + secs(100)), Some(("sending", 0, None, None)));
+        assert_eq!((word(t0 + secs(100)), st.updating().as_deref()), (LightWord::Updating, Some("TL120C")));
+        // A percent of it is too little to go by, and so is a second.
+        st.update_progress(A, Progress { sent: 10, size: 1000, resends: 0 });
+        assert_eq!(update(t0 + secs(110)), Some(("sending", 1, None, None)));
+        st.update_progress(A, Progress { sent: 250, size: 1000, resends: 3 });
+        assert_eq!(update(t0 + secs(101)), Some(("sending", 25, None, None)));
+        assert_eq!(update(t0 + secs(140)), Some(("sending", 25, Some(120), None)));
+
+        st.update_ends(A, Ok(()), t0 + secs(200));
+        st.hung_up(A, t0 + secs(202));
+        assert_eq!(update(t0 + secs(202)), Some(("restarting", 100, None, None)));
+        assert_eq!((word(t0 + secs(210)), st.updating()), (LightWord::Updating, None), "others may go on");
+        // One that stays away is not said to be restarting for ever.
+        assert_ne!(word(t0 + secs(400)), LightWord::Updating);
+        // What comes late changes nothing.
+        st.update_progress(A, Progress { sent: 500, size: 1000, resends: 3 });
+        st.update_ends(A, Err("too late"), t0 + secs(203));
+        assert_eq!(update(t0 + secs(203)), Some(("restarting", 100, None, None)));
+
+        st.connected(A, Some(-50), t0 + secs(215));
+        assert_eq!((update(t0 + secs(215)), word(t0 + secs(215))), (Some(("done", 100, None, None)), LightWord::Connected));
+        st.firmware(A, (0, 1, 4), t0 + secs(216));
+        let s = view(&st, t0 + secs(216));
+        let u = s.lights[0].update.as_ref().unwrap();
+        assert_eq!((u.from.as_deref(), u.to.as_str(), u.file.as_str(), u.stage), (Some("0.1.3"), "0.1.4", "TL21C_V0.1.4.bin", "done"));
+        assert!(texts(&s).contains(&"TL120C sending firmware 0.1.4 x1".to_string()), "{:?}", texts(&s));
+        assert_eq!(s.lights[0].drops, 0, "it was not lost, it restarted");
+        assert!(s.lights[1].update.is_none());
+
+        // Back, and still on the old one: the light turned it down after all.
+        st.update_begins(A, "x.bin", (0, 1, 5), 1000, t0 + secs(300));
+        st.update_ends(A, Ok(()), t0 + secs(400));
+        st.connected(A, None, t0 + secs(420));
+        st.firmware(A, (0, 1, 4), t0 + secs(421));
+        assert_eq!(update(t0 + secs(421)), Some(("failed", 0, None, Some("it still runs 0.1.4".into()))));
+
+        // Broken off.
+        st.update_begins(A, "x.bin", (0, 1, 5), 1000, t0 + secs(500));
+        st.update_ends(A, Err("the light stopped answering"), t0 + secs(510));
+        assert_eq!(update(t0 + secs(511)), Some(("failed", 0, None, Some("the light stopped answering".into()))));
+        assert_eq!(st.updating(), None);
+        assert!(texts(&view(&st, t0 + secs(511))).contains(&"TL120C update failed: the light stopped answering x1".to_string()));
+
+        // The bridge goes down under it, and must not wait for it ever after.
+        st.update_begins(A, "x.bin", (0, 1, 5), 1000, t0 + secs(600));
+        st.set_phase(Phase::NoAdapter, t0 + secs(610));
+        assert_eq!(update(t0 + secs(611)), Some(("failed", 0, None, Some("the bridge was restarted".into()))));
+        assert_eq!(st.updating(), None);
     }
 
     #[test]

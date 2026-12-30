@@ -12,7 +12,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use tracing::{debug, error, info, warn};
 
 use neewer_bridge::config::{self, Config};
-use neewer_bridge::{bridge, commands, logging, recovery, shutdown};
+use neewer_bridge::{bridge, commands, firmware, logging, recovery, shutdown};
 
 /// The Debian package installs the binary here…
 const PACKAGED_EXE_DIR: &str = "/usr/bin";
@@ -226,7 +226,7 @@ enum Command {
         /// Actually flash. Required for the real write (guards against accidents).
         #[arg(long)]
         confirm: bool,
-        /// Go ahead although the file is named for another model than the light. The
+        /// Go ahead although the file is for another model than the light. The
         /// light accepts any image whose bytes add up, so be sure it is the right one.
         #[arg(long)]
         ignore_model: bool,
@@ -242,10 +242,10 @@ enum Command {
         /// How long to wait to find the light, seconds.
         #[arg(long, default_value_t = 20)]
         seconds: u64,
-        /// Delay between the 20-byte GATT fragments of each OTA frame, milliseconds.
-        /// On a marginal link, raising this (e.g. 20-40) gives the device's UART
-        /// reassembler more time and cuts silent chunk drops / device resends.
-        #[arg(long, default_value_t = 15)]
+        /// Time between the 20-byte pieces the firmware is sent in, milliseconds.
+        /// A light drops what is more than 200 ms apart, so 100 is the most.
+        #[arg(long, default_value_t = firmware::FRAGMENT_GAP.as_millis() as u64,
+              value_parser = clap::value_parser!(u64).range(0..=firmware::MAX_FRAGMENT_GAP.as_millis() as u64))]
         chunk_delay_ms: u64,
     },
     /// Listen for ArtNet and print received ArtDmx packets (no BLE needed).
@@ -655,10 +655,10 @@ async fn dispatch(
             // V<maj>.<min>.<patch> marker. Refusing to guess beats stamping a
             // wrong version into the 0x96 header.
             let ver = match version {
-                Some(s) => commands::parse_version_triplet(s)?,
+                Some(s) => firmware::name::parse_version_triplet(s)?,
                 None => {
                     let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-                    commands::version_from_filename(fname).with_context(|| {
+                    firmware::name::version_from_filename(fname).with_context(|| {
                         format!(
                             "could not derive a firmware version from {fname:?} — pass \
                              --version MAJOR.MINOR.PATCH (it should match the .bin)"

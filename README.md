@@ -85,6 +85,13 @@ takes the line out again, and a `ControllerMode` you set yourself is left
 alone. If you want classic Bluetooth back, delete the line and run
 `sudo systemctl restart bluetooth`; upgrades won't put it back.
 
+If your dongle has a Realtek RTL8761B in it (TP-Link UB500 and many others),
+the package also stops it from changing radio channels every three seconds,
+which used to drop lights with a weak signal. Plug the dongle in again or
+reboot once for that to take effect. It's one small file,
+`/lib/firmware/updates/rtl_bt/rtl8761bu_config.bin`: delete it to undo it, or
+remove the package.
+
 ## Web page
 
 Open `http://<this machine>:8092` in a browser. It shows every light: whether
@@ -92,6 +99,11 @@ it's connected, its signal, its last 24 hours, and the colour it's being sent.
 You can add, rename, re-patch and remove lights, blink one to find it, make it
 reconnect, and reset Bluetooth. It doesn't control the lights; that's what DMX
 is for.
+
+It can also update a light: open the light, choose Neewer's `.bin` file under
+`firmware`, and hold `update`. That takes a few minutes, ten with a weak signal,
+and the light has to stay powered. If it breaks off, the light keeps its old
+firmware. A file for another light is refused.
 
 The page is open to anyone on your network. Set a `password` under `[web]` in
 the config to change that, or `enabled = false` to turn the page off. The
@@ -114,7 +126,7 @@ Run `neewer-bridge <command> --help` for the flags on each.
 | `models` | List the built-in model catalog. |
 | `adapters` | List Bluetooth adapters and their addresses. |
 | `inspect <MAC>` | Dump a device's GATT services (for unknown lights). |
-| `ota <MAC>` | Flash Neewer firmware to a light. `--check` dry-runs, `--confirm` writes. Refuses a file named for another model. Stop the bridge first. |
+| `ota <MAC>` | Flash Neewer firmware to a light. `--check` dry-runs, `--confirm` writes. Refuses a file for another light. Stop the bridge first, or use the web page. |
 
 `-v` turns on debug logging (shows every BLE write as hex), `-vv` adds the
 Bluetooth wire logs. `--config PATH` points at a different config file; by
